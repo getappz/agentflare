@@ -191,11 +191,11 @@ fn sync(db: &Path, req: &InsightsRequest) -> Result<Value, ErrorData> {
         db_path: db.into(),
         ..Default::default()
     };
-    config.project = match req.project.as_deref() {
-        Some("*") => None,
-        Some(p) if !p.trim().is_empty() => Some(p.into()),
-        _ => Some(flare_git_core::branch::repo_toplevel(&cwd).unwrap_or(cwd)),
-    };
+    match req.project.as_deref() {
+        Some("*") => {}
+        Some(p) if !p.trim().is_empty() => config.project = Some(p.into()),
+        _ => crate::handoff::scope_to_project(&mut config, &cwd),
+    }
     let store = InsightsStore::open(db).map_err(internal)?;
     let empty = req
         .force
@@ -221,7 +221,7 @@ fn sync(db: &Path, req: &InsightsRequest) -> Result<Value, ErrorData> {
         None => 0,
     };
     Ok(
-        json!({"ok":ok,"sources":results,"pruned_sessions":pruned,"project":config.project,"db_path":db}),
+        json!({"ok":ok,"sources":results,"pruned_sessions":pruned,"project":config.project,"project_aliases":config.project_aliases,"db_path":db}),
     )
 }
 
