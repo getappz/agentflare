@@ -75,6 +75,11 @@ pub struct PrInfo {
 /// the caller supplies this (GitHub-backed in the CLI, a fake in tests).
 pub trait PrLookup: Sync {
     fn for_branch(&self, branch: &str) -> Option<PrInfo>;
+
+    /// A PR containing this exact commit that merged into the default branch.
+    fn merged_for_commit(&self, _sha: &str, _default: &str) -> Option<u64> {
+        None
+    }
 }
 
 pub struct NoPrLookup;
@@ -116,7 +121,11 @@ pub struct ScanInput<'a> {
 /// `--only` / `--exclude`: a glob may name the label (a path, for worktrees
 /// and artifacts) or the branch an item carries.
 fn wanted(opts: &CleanOptions, label: &str, branch: Option<&str>) -> bool {
-    let hit = |g: &String| glob_match(g, label) || branch.is_some_and(|b| glob_match(g, b));
+    let hit = |g: &String| {
+        #[cfg(windows)]
+        let g = &g.replace('\\', "/");
+        glob_match(g, label) || branch.is_some_and(|b| glob_match(g, b))
+    };
     (opts.only.is_empty() || opts.only.iter().any(hit)) && !opts.exclude.iter().any(hit)
 }
 
@@ -134,7 +143,7 @@ fn scan_git(input: &ScanInput, repo_root: &Path, plan: &mut Plan) {
     };
     if opts.branches || opts.worktrees {
         let branches = merged::classify_local(input, repo_root, &default);
-        let (items, skipped) = worktrees::candidates(input, repo_root, branches);
+        let (items, skipped) = worktrees::candidates(input, repo_root, &default, branches);
         plan.items.extend(items);
         plan.skipped.extend(skipped);
     }

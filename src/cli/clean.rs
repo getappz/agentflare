@@ -146,6 +146,21 @@ struct GithubPrs {
 }
 
 impl PrLookup for GithubPrs {
+    fn merged_for_commit(&self, sha: &str, default: &str) -> Option<u64> {
+        let path = format!("/repos/{}/commits/{sha}/pulls", self.repo);
+        let json = self
+            .client
+            .get_paginated(&path, crate::github::client::as_array)
+            .ok()?;
+        let prs: Vec<crate::github::models::PullRequest> = serde_json::from_value(json).ok()?;
+        prs.into_iter()
+            .find(|pr| {
+                pr.merged_at.is_some()
+                    && pr.base.as_ref().is_some_and(|base| base.git_ref == default)
+            })
+            .map(|pr| pr.number)
+    }
+
     fn for_branch(&self, branch: &str) -> Option<PrInfo> {
         let pr = crate::github::pulls::find_existing(&self.client, &self.repo, branch).ok()??;
         let head_sha = pr.head.as_ref().map(|h| h.sha.clone()).unwrap_or_default();
@@ -524,6 +539,56 @@ pub fn run(args: CleanArgs) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn detached_tip_uses_the_merged_pr_for_its_sha_and_default_branch() {
+        use crate::github::test_support::{MockResponse, MockServer};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path();
+        run_in(repo, &["init", "-b", "main"]).unwrap();
+        run_in(repo, &["config", "user.name", "Test"]).unwrap();
+        run_in(repo, &["config", "user.email", "test@example.org"]).unwrap();
+        run_in(repo, &["commit", "--allow-empty", "-m", "base"]).unwrap();
+        let wt = repo.join("review");
+        run_in(repo, &["worktree", "add", "--detach", wt.to_str().unwrap()]).unwrap();
+        std::fs::write(wt.join("feature"), "original patch").unwrap();
+        run_in(&wt, &["add", "feature"]).unwrap();
+        run_in(&wt, &["commit", "-m", "feature"]).unwrap();
+        let sha = run_in(&wt, &["rev-parse", "HEAD"]).unwrap();
+        let stub = MockServer::start(vec![MockResponse::json(
+            200,
+            r#"[
+            {"number":1,"title":"","html_url":"","state":"closed","base":{"ref":"main"}},
+            {"number":2,"title":"","html_url":"","state":"closed","merged_at":"today","base":{"ref":"release"}},
+            {"number":3,"title":"","html_url":"","state":"closed","merged_at":"today","base":{"ref":"main"}}
+        ]"#,
+        )]);
+        let prs = GithubPrs {
+            client: stub.client(None),
+            repo: crate::github::RepoId::parse("owner/project").unwrap(),
+            repo_root: repo.into(),
+        };
+        let plan = clean::scan(&ScanInput {
+            repo_root: Some(repo),
+            scan_root: repo,
+            opts: &CleanOptions {
+                worktrees: true,
+                ..Default::default()
+            },
+            prs: &prs,
+            pr_lookup_available: true,
+            claimed_items: &HashSet::new(),
+            item_states: &HashMap::new(),
+            live: &[],
+        });
+        assert_eq!(plan.items.len(), 1, "{plan:?}");
+        assert_eq!(plan.items[0].reason, "clean · PR #3 merged");
+        assert!(
+            stub.requests()[0]
+                .path
+                .starts_with(&format!("/repos/owner/project/commits/{sha}/pulls?"))
+        );
+    }
 
     #[test]
     fn parses_durations() {

@@ -22,6 +22,7 @@ pub struct Outcome {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RestoreEntry {
     pub kind: Kind,
+    /// Empty for a detached checkout; restore with `git worktree add --detach <path> <sha>`.
     pub name: String,
     pub sha: String,
     pub path: Option<PathBuf>,
@@ -89,6 +90,43 @@ struct Ctx<'a> {
     trash: Option<PathBuf>,
 }
 
+#[cfg(windows)]
+fn unlink_node_junctions(root: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            // DirEntry::metadata does not follow links.
+            let attrs = entry
+                .metadata()
+                .map_err(|e| e.to_string())?
+                .file_attributes();
+            if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                continue;
+            }
+            if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                if entry.file_name().eq_ignore_ascii_case("node_modules") {
+                    let link = entry.path();
+                    let rel = link.strip_prefix(root).map_err(|e| e.to_string())?;
+                    if !run_in(root, &["ls-files", "--", &rel.to_string_lossy()])?.is_empty() {
+                        return Err(format!("tracked dependency link: {}", link.display()));
+                    }
+                    std::fs::remove_dir(&link)
+                        .map_err(|e| format!("cannot unlink {}: {e}", link.display()))?;
+                }
+            } else if entry.file_name() != ".git" {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn remove_worktree(
     ctx: &Ctx,
     item: &Item,
@@ -96,28 +134,26 @@ fn remove_worktree(
     report: &mut Report,
 ) -> Result<String, String> {
     let repo = ctx.repo_root.ok_or("not a git repository")?;
-    let (name, sha) = (
-        item.branch.as_deref().ok_or("item has no branch")?,
-        item.sha.as_deref().ok_or("item has no sha")?,
-    );
+    let sha = item.sha.as_deref().ok_or("item has no sha")?;
     // Re-read the registration: the plan may be minutes old, and the same
     // checks that admitted the worktree must still hold right now.
     let listing = run_in(repo, &["worktree", "list", "--porcelain"])?;
     let entry = crate::doctor::parse_worktree_list(&listing)
         .into_iter()
+        .skip(1) // The main checkout can never be removed.
         .find(|e| paths::canonical(Path::new(&e.path)) == path)
         .ok_or("no longer a registered worktree")?;
-    if entry.branch.as_deref() != Some(name) {
+    if entry.branch != item.branch {
         return Err("worktree switched branch since the plan".into());
     }
-    let locked = entry.locked.as_deref();
-    if let Some(reason) = worktrees::blocker(&ctx.live, ctx.claimed, path, path, locked) {
+    if let Some(reason) = worktrees::blocker(&ctx.live, ctx.claimed, path, &entry) {
         return Err(reason);
     }
-    let full = format!("refs/heads/{name}");
-    if run_in(repo, &["rev-parse", "--verify", "--quiet", &full]).as_deref() != Ok(sha) {
-        return Err("branch moved since the plan; left untouched".into());
+    if entry.head.as_deref() != Some(sha) {
+        return Err("worktree HEAD moved since the plan; left untouched".into());
     }
+    #[cfg(windows)]
+    unlink_node_junctions(path)?;
     // Park the heavy ignored directories first, so git only has source
     // files left to delete. The tree is clean, so anything matched here is
     // either tracked (kept) or ignored build output. The trash must sit
@@ -130,26 +166,37 @@ fn remove_worktree(
         let rel = dir.strip_prefix(path).unwrap_or(&dir).to_string_lossy();
         if let Some(trash) = outside.as_deref().filter(|t| !t.starts_with(path))
             && run_in(path, &["ls-files", "--", &rel]).is_ok_and(|o| o.is_empty())
-            && let Ok(parked) = park_dir_in(&dir, &item.label, trash)
+            && let Ok(parked) = park_dir_in(
+                &dir,
+                &dir.file_name().unwrap_or_default().to_string_lossy(),
+                trash,
+            )
         {
             report.parked.push(parked);
         }
     }
     let p = path.to_string_lossy();
-    if locked.is_some() {
+    if entry.locked.is_some() {
         // Only our own stale lock reaches here; `blocker` refused the rest.
         run_in(repo, &["worktree", "unlock", &p])?;
     }
     // No --force: git's own dirty-tree refusal stays as a second guard.
     run_in(repo, &["worktree", "remove", &p])?;
-    delete_branch(repo, name, sha)?;
+    if let Some(name) = &item.branch {
+        delete_branch(repo, name, sha)?;
+    }
     report.restore.push(RestoreEntry {
         kind: Kind::Worktree,
-        name: name.into(),
+        name: item.branch.clone().unwrap_or_default(),
         sha: sha.into(),
         path: Some(path.to_path_buf()),
     });
-    Ok("worktree and branch removed".into())
+    run_in(repo, &["worktree", "prune"])?;
+    if item.branch.is_none() {
+        Ok("detached worktree removed".into())
+    } else {
+        Ok("worktree and branch removed".into())
+    }
 }
 
 fn remove_artifact(
@@ -312,6 +359,141 @@ mod tests {
     use crate::shell::test_support::init_repo_with_branch;
     use crate::shell::{run_in, run_in_ok};
     use std::collections::HashSet;
+
+    #[test]
+    fn external_detached_ancestor_is_removed_and_unregistered() {
+        let repo = init_repo_with_branch("main");
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let wt = elsewhere.path().join("codex-checkout");
+        run_in(
+            &repo.path,
+            &["worktree", "add", "--detach", wt.to_str().unwrap()],
+        )
+        .unwrap();
+        run_in(
+            &repo.path,
+            &["commit", "--allow-empty", "-m", "main advanced"],
+        )
+        .unwrap();
+        run_in(
+            &repo.path,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        )
+        .unwrap();
+        let native_pattern = wt.to_string_lossy().into_owned();
+        let mut opts = git_opts();
+        opts.exclude.push(native_pattern.clone());
+        assert!(scan_repo(&repo.path, &opts).items.is_empty());
+        opts.only.push(native_pattern);
+        opts.exclude.clear();
+        let plan = scan_repo(&repo.path, &opts);
+        let item = plan
+            .items
+            .iter()
+            .find(|i| i.kind == Kind::Worktree)
+            .expect("detached ancestor");
+        assert_eq!(item.reason, "clean · merged into main");
+        assert_eq!(item.branch, None);
+        let report = apply(
+            Some(&repo.path),
+            &repo.path,
+            &plan.items,
+            &HashSet::new(),
+            &mut |_| {},
+        );
+        assert_eq!(report.failed(), 0, "{:?}", report.outcomes);
+        assert!(!wt.exists());
+        assert!(
+            !run_in(&repo.path, &["worktree", "list"])
+                .unwrap()
+                .contains("codex-checkout")
+        );
+    }
+
+    #[test]
+    fn detached_patch_equivalent_is_removed_only_after_landing() {
+        let repo = init_repo_with_branch("main");
+        let wt = repo.path.join("review");
+        run_in(
+            &repo.path,
+            &["worktree", "add", "--detach", wt.to_str().unwrap()],
+        )
+        .unwrap();
+        let old = scan_repo(&repo.path, &git_opts());
+        std::fs::write(wt.join("feature"), "change").unwrap();
+        run_in(&wt, &["add", "feature"]).unwrap();
+        run_in(&wt, &["commit", "-m", "feature"]).unwrap();
+        let sha = run_in(&wt, &["rev-parse", "HEAD"]).unwrap();
+        let apply_plan = |plan: &crate::clean::Plan| {
+            apply(
+                Some(&repo.path),
+                &repo.path,
+                &plan.items,
+                &HashSet::new(),
+                &mut |_| {},
+            )
+        };
+        assert_eq!(apply_plan(&old).failed(), 1);
+        let pending = scan_repo(&repo.path, &git_opts());
+        assert!(pending.items.is_empty());
+        assert!(
+            pending
+                .skipped
+                .iter()
+                .any(|s| s.reason == "detached HEAD · 1 commit(s) not in main")
+        );
+        run_in(&repo.path, &["merge", "--squash", &sha]).unwrap();
+        run_in(&repo.path, &["commit", "-m", "land feature (#3)"]).unwrap();
+        assert_ne!(run_in(&repo.path, &["rev-parse", "HEAD"]).unwrap(), sha);
+        let landed = scan_repo(&repo.path, &git_opts());
+        assert_eq!(landed.items[0].reason, "clean · patches already in main");
+        assert_eq!(apply_plan(&landed).failed(), 0);
+        assert!(!wt.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_node_modules_junction_leaves_main_packages_intact() {
+        let repo = init_repo_with_branch("main");
+        let target = repo.path.join("node_modules");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("sentinel"), "main packages").unwrap();
+        std::fs::write(repo.path.join(".gitignore"), "node_modules\n").unwrap();
+        run_in(&repo.path, &["add", ".gitignore"]).unwrap();
+        run_in(&repo.path, &["commit", "-m", "ignore packages"]).unwrap();
+        let wt = repo.path.join("review");
+        run_in(
+            &repo.path,
+            &["worktree", "add", "--detach", wt.to_str().unwrap()],
+        )
+        .unwrap();
+        let junction = wt.join("node_modules");
+        assert!(
+            std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&target)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let plan = scan_repo(&repo.path, &git_opts());
+        assert!(junction.join("sentinel").exists());
+        let report = apply(
+            Some(&repo.path),
+            &repo.path,
+            &plan.items,
+            &HashSet::new(),
+            &mut |_| {},
+        );
+        assert_eq!(report.failed(), 0, "{:?}", report.outcomes);
+        purge(&report.parked);
+        assert!(!wt.exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join("sentinel")).unwrap(),
+            "main packages"
+        );
+    }
 
     fn has_branch(repo: &std::path::Path, name: &str) -> bool {
         let full = format!("refs/heads/{name}");

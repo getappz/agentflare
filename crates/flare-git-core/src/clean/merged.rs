@@ -22,9 +22,9 @@ pub(super) struct BranchInfo {
 pub(super) fn base_ref(repo_root: &Path, default: &str) -> String {
     let remote = format!("refs/remotes/origin/{default}");
     if run_in_ok(repo_root, &["rev-parse", "--verify", "--quiet", &remote]) {
-        format!("origin/{default}")
+        remote
     } else {
-        default.to_string()
+        format!("refs/heads/{default}")
     }
 }
 
@@ -159,10 +159,20 @@ fn classify_one(
     if current.map(str::trim) == Some(name) {
         return Verdict::Skip("current branch".into());
     }
-    let full = format!("refs/heads/{name}");
-    if is_ancestor(repo_root, &full, base) {
+    classify_tip(input, repo_root, default, base, Some(name), sha)
+}
+
+pub(super) fn classify_tip(
+    input: &ScanInput,
+    repo_root: &Path,
+    default: &str,
+    base: &str,
+    branch: Option<&str>,
+    sha: &str,
+) -> Verdict {
+    if is_ancestor(repo_root, sha, base) {
         // A fresh task branch looks "merged" only because work has not started.
-        if let Some(id) = task_sequence_id(name)
+        if let Some(id) = branch.and_then(task_sequence_id)
             && let Some(state) = input.item_states.get(id)
             && state != "completed"
             && state != "cancelled"
@@ -172,15 +182,37 @@ fn classify_one(
         return Verdict::Merged(format!("merged into {default}"));
     }
     // `git cherry` marks a commit `+` when no patch-equivalent is upstream.
-    // An unreadable answer counts as "has unmerged commits".
-    let cherry = run_in(repo_root, &["cherry", base, &full]).unwrap_or_else(|_| "+".into());
-    let ahead = cherry.lines().filter(|l| l.starts_with('+')).count();
+    let cherry = match run_in(repo_root, &["cherry", base, sha]) {
+        Ok(cherry) => cherry,
+        Err(e) => return Verdict::Skip(format!("cannot compare HEAD to {default}: {e}")),
+    };
+    let mut ahead = cherry.lines().filter(|l| l.starts_with('+')).count();
+    if branch.is_none() {
+        // git cherry omits merge commits, including their conflict resolutions.
+        let range = format!("{base}..{sha}");
+        let Some(merges) = run_in_opt(repo_root, &["rev-list", "--count", "--merges", &range])
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            return Verdict::Skip(format!(
+                "cannot count detached HEAD commits outside {default}"
+            ));
+        };
+        ahead += merges;
+    }
     if ahead == 0 {
         return Verdict::Merged(format!("patches already in {default}"));
     }
+    let Some(name) = branch else {
+        return match input.prs.merged_for_commit(sha, default) {
+            Some(number) => Verdict::Merged(format!("PR #{number} merged")),
+            None => Verdict::Skip(format!(
+                "detached HEAD · {ahead} commit(s) not in {default}"
+            )),
+        };
+    };
     // Squash merges leave no ancestor and no equivalent patches; these offline checks catch
     // them without a GitHub lookup. Anything they cannot prove falls through to the PR check.
-    if let Some(why) = squash_merged(repo_root, base, &full, default) {
+    if let Some(why) = squash_merged(repo_root, base, sha, default) {
         return Verdict::Merged(why);
     }
     let Some(pr) = input.prs.for_branch(name) else {
@@ -498,7 +530,7 @@ mod tests {
     #[test]
     fn works_without_an_origin_remote() {
         let repo = init_repo_with_branch("master");
-        assert_eq!(base_ref(&repo.path, "master"), "master");
+        assert_eq!(base_ref(&repo.path, "master"), "refs/heads/master");
         run_in(&repo.path, &["branch", "done"]).unwrap();
         let v = verdicts(&repo, &NoPrLookup, &HashMap::new());
         assert!(v["done"].starts_with("merged:"), "{v:?}");

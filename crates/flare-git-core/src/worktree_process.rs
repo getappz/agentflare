@@ -4,6 +4,7 @@
 
 use std::io::Read;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 use std::time::Duration;
 
