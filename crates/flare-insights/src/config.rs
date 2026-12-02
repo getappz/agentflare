@@ -9,6 +9,9 @@ pub struct InsightsConfig {
     pub sources: HashMap<String, PathBuf>,
     pub pricing: PricingTable,
     pub project: Option<PathBuf>,
+    /// Extra roots that name the same project (junction/drive aliases, the
+    /// main checkout of a linked worktree). Only meaningful with `project`.
+    pub project_aliases: Vec<PathBuf>,
 }
 
 impl Default for InsightsConfig {
@@ -21,25 +24,49 @@ impl Default for InsightsConfig {
             sources: default_sources(),
             pricing: PricingTable::default(),
             project: None,
+            project_aliases: Vec::new(),
         }
     }
 }
 
 impl InsightsConfig {
+    fn project_roots(&self) -> impl Iterator<Item = &PathBuf> {
+        self.project.iter().chain(&self.project_aliases)
+    }
+
     pub fn matches_project(&self, path: Option<&str>) -> bool {
-        self.project.as_ref().is_none_or(|root| {
-            path.is_some_and(|path| {
-                normalized_path(Path::new(path)).starts_with(normalized_path(root))
-            })
-        })
+        self.project.is_none()
+            || path.is_some_and(|p| path_within_any(Path::new(p), self.project_roots()))
     }
 
     pub fn cursor_source(&self, source: &str) -> String {
-        match &self.project {
-            Some(root) => format!("{source}:project:{}", normalized_path(root).display()),
-            None => source.to_string(),
+        if self.project.is_none() {
+            return source.to_string();
+        }
+        // The key spans every root: widening the scope must not reuse a cursor
+        // that already skipped files outside the narrower one.
+        let mut keys: Vec<String> = self
+            .project_roots()
+            .map(|r| normalized_path(r).display().to_string())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        match keys.as_slice() {
+            [root] => format!("{source}:project:{root}"),
+            _ => format!("{source}:projects:{keys:?}"),
         }
     }
+}
+
+/// True when `path` is `root` or below it, ignoring Windows separator, drive
+/// case and `\\?\` spelling differences (Unix paths stay case-sensitive).
+pub fn path_within(path: &Path, root: &Path) -> bool {
+    normalized_path(path).starts_with(normalized_path(root))
+}
+
+/// [`path_within`] against any of `roots`.
+pub fn path_within_any<'a>(path: &Path, roots: impl IntoIterator<Item = &'a PathBuf>) -> bool {
+    roots.into_iter().any(|root| path_within(path, root))
 }
 
 fn normalized_path(path: &Path) -> PathBuf {
@@ -376,6 +403,64 @@ mod tests {
                     None => std::env::remove_var(self.key),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn project_aliases_widen_matching_and_cursor_key() {
+        let mut config = InsightsConfig {
+            project: Some(PathBuf::from("/real/repo")),
+            ..Default::default()
+        };
+        assert!(config.matches_project(Some("/real/repo/src")));
+        assert!(!config.matches_project(Some("/alias/repo")));
+        let narrow_key = config.cursor_source("codex");
+        // Single-root key keeps its pre-alias format.
+        assert_eq!(
+            narrow_key,
+            format!(
+                "codex:project:{}",
+                normalized_path(Path::new("/real/repo")).display()
+            )
+        );
+
+        config.project_aliases = vec![PathBuf::from("/alias/repo")];
+        assert!(config.matches_project(Some("/alias/repo")));
+        assert!(config.matches_project(Some("/alias/repo/.worktrees/x")));
+        assert!(!config.matches_project(Some("/alias/repo2")));
+        assert!(!config.matches_project(None));
+        // A wider scope must not reuse the cursor of the narrower one.
+        assert_ne!(config.cursor_source("codex"), narrow_key);
+        // Global scope is unaffected.
+        config.project = None;
+        assert!(config.matches_project(None));
+        assert_eq!(config.cursor_source("codex"), "codex");
+    }
+
+    /// `C:\Users\me\workspace\repo` (junction) vs `D:/workspace/repo` (git root):
+    /// separators, drive case and `\\?\` spelling must not matter.
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_alias_and_spelling_differences_match() {
+        let config = InsightsConfig {
+            project: Some(PathBuf::from("D:/workspace/sarvo-poos")),
+            project_aliases: vec![PathBuf::from(r"C:\Users\shiva\workspace\sarvo-poos")],
+            ..Default::default()
+        };
+        for path in [
+            r"C:\Users\shiva\workspace\sarvo-poos",
+            r"c:/users/shiva/Workspace/sarvo-poos/src",
+            r"\\?\C:\Users\shiva\workspace\sarvo-poos\.worktrees\x",
+            r"D:\workspace\sarvo-poos",
+            "d:/Workspace/Sarvo-Poos/crates",
+        ] {
+            assert!(config.matches_project(Some(path)), "{path}");
+        }
+        for path in [
+            r"C:\Users\shiva\workspace\sarvo-poos-other",
+            r"D:\workspace\other",
+        ] {
+            assert!(!config.matches_project(Some(path)), "{path}");
         }
     }
 

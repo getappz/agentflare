@@ -868,6 +868,7 @@ mod tests {
             sources,
             pricing: PricingTable::default(),
             project: None,
+            project_aliases: Vec::new(),
         };
         let mut progress = |_: usize, _: usize| {};
         let bundle = OpenCodeAdapter
