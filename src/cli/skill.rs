@@ -1106,6 +1106,21 @@ mod tests {
     }
 
     #[test]
+    fn catalog_search_respects_match_mode() {
+        crate::paths::test_support::with_temp_home(|| {
+            let reg = tempfile::tempdir().unwrap();
+            write_fixture_skill(reg.path(), "rust-tools", "Rust tooling");
+            save_registries(&[reg.path().to_string_lossy().into_owned()]);
+
+            let hits = |mode| block_on(catalog_hits("rust python", 5, mode, false, false));
+            assert!(hits(MatchMode::All).is_empty());
+            let any = hits(MatchMode::Any);
+            assert_eq!(any.len(), 1);
+            assert_eq!(any[0].name, "rust-tools");
+        });
+    }
+
+    #[test]
     fn install_from_registries_stages_only_in_agentflare_dir_and_rejects_unsafe_names() {
         crate::paths::test_support::with_temp_home(|| {
             let reg = tempfile::tempdir().unwrap();

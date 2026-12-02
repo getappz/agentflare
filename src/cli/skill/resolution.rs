@@ -85,7 +85,7 @@ pub(super) fn stage(skill: &Skill, root: &Path) -> Result<(), SkillError> {
         .prefix(".install-")
         .tempdir_in(&skills)
         .map_err(|e| SkillError::io(&skills, e))?;
-    copy_contents(&skill.path, tmp.path(), root, true)
+    copy_contents(&skill.path, tmp.path(), root, 0, &mut CopyBudget::default())
         .map_err(|e| SkillError::io(&skill.path, e))?;
     match std::fs::rename(tmp.path(), &dest) {
         Ok(()) => Ok(()),
@@ -95,18 +95,45 @@ pub(super) fn stage(skill: &Skill, root: &Path) -> Result<(), SkillError> {
     }
 }
 
+const MAX_COPY_ENTRIES: usize = 10_000;
+const MAX_COPY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_COPY_DEPTH: usize = 64;
+
+#[derive(Default)]
+struct CopyBudget {
+    entries: usize,
+    bytes: u64,
+}
+
+fn copy_limit_error() -> std::io::Error {
+    std::io::Error::other("skill exceeds the installation size or nesting limit")
+}
+
 /// Copy one skill directory. Nested directories holding their own SKILL.md are
 /// separate skills and are left out. Symlinks are followed only when their
-/// target stays inside `root` and is not an ancestor (which would loop).
-fn copy_contents(from: &Path, to: &Path, root: &Path, top: bool) -> std::io::Result<()> {
+/// target stays inside `root`. A shared budget bounds expansion through aliases.
+fn copy_contents(
+    from: &Path,
+    to: &Path,
+    root: &Path,
+    depth: usize,
+    budget: &mut CopyBudget,
+) -> std::io::Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(copy_limit_error());
+    }
     let here = from.canonicalize()?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
+        budget.entries += 1;
+        if budget.entries > MAX_COPY_ENTRIES {
+            return Err(copy_limit_error());
+        }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.')
             || matches!(name.as_ref(), "__pycache__" | "__pypackages__")
-            || (top && name == "metadata.json")
+            || (depth == 0 && name == "metadata.json")
         {
             continue;
         }
@@ -131,8 +158,12 @@ fn copy_contents(from: &Path, to: &Path, root: &Path, top: bool) -> std::io::Res
                 continue;
             }
             std::fs::create_dir(&dest)?;
-            copy_contents(&path, &dest, root, false)?;
+            copy_contents(&path, &dest, root, depth + 1, budget)?;
         } else if kind.is_file() {
+            budget.bytes = budget.bytes.saturating_add(std::fs::metadata(&path)?.len());
+            if budget.bytes > MAX_COPY_BYTES {
+                return Err(copy_limit_error());
+            }
             std::fs::copy(&path, dest)?;
         }
     }
@@ -240,11 +271,12 @@ async fn registry_or_fallback(name: &str) -> Option<(String, Option<String>)> {
 }
 
 /// Skills from configured registries (and optionally installed ones) whose
-/// name or description holds every query word. `remote: false` skips
+/// name or description matches the query words. `remote: false` skips
 /// registries that need a git clone, for latency-sensitive callers.
 pub(crate) async fn catalog_hits(
     query: &str,
     limit: usize,
+    mode: MatchMode,
     include_installed: bool,
     remote: bool,
 ) -> Vec<skill_registry::SkillHit> {
@@ -267,14 +299,18 @@ pub(crate) async fn catalog_hits(
             Ok((_checkout, _root, skills)) => {
                 for skill in skills {
                     let text = format!("{} {}", skill.name, skill.description).to_lowercase();
+                    let matches = match mode {
+                        MatchMode::All => words.iter().all(|word| text.contains(word)),
+                        MatchMode::Any => words.iter().any(|word| text.contains(word)),
+                    };
                     if is_plain_skill_name(&skill.name)
-                        && words.iter().all(|word| text.contains(word))
+                        && matches
                         && seen.insert(skill.name.clone())
                     {
                         let hint = format!("agentflare skills get {}", skill.name);
                         hits.push(skill_registry::SkillHit::external(
                             skill.name,
-                            &redact_url_credentials(&source),
+                            redact_url_credentials(&source),
                             skill.description,
                             Some(hint),
                             None,
@@ -292,7 +328,7 @@ pub(crate) async fn catalog_hits(
 }
 
 pub(super) async fn search(query: &str) {
-    let mut hits = catalog_hits(query, usize::MAX, true, true).await;
+    let mut hits = catalog_hits(query, usize::MAX, MatchMode::All, true, true).await;
     if hits.is_empty() {
         hits = skill_registry::skills_sh::search_skills_sh(query, 10);
     }
@@ -305,6 +341,36 @@ pub(super) async fn search(query: &str) {
             hit.name,
             hit.description,
             hit.install_hint.unwrap_or_default()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_budget_is_shared_across_subdirectories() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        for name in ["one", "two"] {
+            let subdir = root.path().join(name);
+            std::fs::create_dir(&subdir).unwrap();
+            std::fs::write(subdir.join("data"), b"ab").unwrap();
+        }
+        let mut budget = CopyBudget {
+            bytes: MAX_COPY_BYTES - 3,
+            ..Default::default()
+        };
+        let error =
+            copy_contents(root.path(), dest.path(), root.path(), 0, &mut budget).unwrap_err();
+        assert_eq!(error.to_string(), copy_limit_error().to_string());
+        assert_eq!(
+            ["one", "two"]
+                .into_iter()
+                .filter(|name| dest.path().join(name).join("data").is_file())
+                .count(),
+            1
         );
     }
 }

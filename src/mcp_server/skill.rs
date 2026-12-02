@@ -66,7 +66,7 @@ impl AgentflareMcp {
                 let room = limit.saturating_sub(local.len()).div_ceil(2);
                 if room > 0 {
                     let registry =
-                        crate::cli::skill::catalog_hits(&query, limit, false, false).await;
+                        crate::cli::skill::catalog_hits(&query, limit, mode, false, false).await;
                     let mut added = 0;
                     for hit in registry {
                         if added == room {
