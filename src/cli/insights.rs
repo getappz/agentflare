@@ -160,11 +160,14 @@ mod evidence_tests {
         let nested = repo.path().join("src");
         std::fs::create_dir(&nested).unwrap();
         assert_eq!(
-            dunce::canonicalize(sync_project(&nested)).unwrap(),
+            dunce::canonicalize(&crate::handoff::project_roots(&nested)[0]).unwrap(),
             dunce::canonicalize(repo.path()).unwrap()
         );
         let non_git = tempfile::tempdir().unwrap();
-        assert_eq!(sync_project(non_git.path()), non_git.path().to_path_buf());
+        assert_eq!(
+            crate::handoff::project_roots(non_git.path())[0],
+            non_git.path().to_path_buf()
+        );
     }
 
     #[test]
@@ -282,10 +285,6 @@ fn open_store(db: PathBuf) -> flare_insights::store::InsightsStore {
     })
 }
 
-fn sync_project(cwd: &std::path::Path) -> PathBuf {
-    flare_git_core::branch::repo_toplevel(cwd).unwrap_or_else(|| cwd.to_path_buf())
-}
-
 fn run_sync(db: PathBuf, args: SyncArgs) {
     use std::io::Write;
 
@@ -296,9 +295,10 @@ fn run_sync(db: PathBuf, args: SyncArgs) {
             crate::ui::error(&format!("cannot resolve sync project: {e}"));
             std::process::exit(1);
         });
-        let project = sync_project(&cwd);
-        eprintln!("syncing project {}", project.display());
-        config.project = Some(project);
+        crate::handoff::scope_to_project(&mut config, &cwd);
+        if let Some(project) = &config.project {
+            eprintln!("syncing project {}", project.display());
+        }
     }
     let mgr = flare_insights::ingest::IngestManager::new();
     let mut totals = flare_insights::store::IngestStats::default();

@@ -54,6 +54,46 @@ fn session_json(s: &flare_insights::model::Session) -> serde_json::Value {
     })
 }
 
+/// Newest eligible session across every source, strictly by `updated_at`
+/// (the store orders `updated_at DESC`). Eligible = matches `from`, is not the
+/// calling session (`current`, else not the receiver's own source), and its
+/// cwd/project path is under one of `roots`.
+fn pick_latest(
+    store: &flare_insights::store::InsightsStore,
+    roots: &[std::path::PathBuf],
+    from: &str,
+    current: Option<&str>,
+    target_canon: &str,
+) -> Result<Option<flare_insights::model::Session>, ErrorData> {
+    // Paginated: filters run per page so an eligible session past the
+    // first page isn't hidden by newer ineligible rows.
+    let mut offset = 0usize;
+    loop {
+        let page = store
+            .list_sessions(50, offset)
+            .map_err(|e| internal(format!("session list failed: {e}")))?;
+        let page_len = page.len();
+        let found = page
+            .into_iter()
+            .filter(|s| from == "auto" || s.source.as_str() == from)
+            .filter(|s| match current {
+                Some(id) => s.id != id,
+                None => s.source.as_str() != target_canon,
+            })
+            .find(|s| {
+                // OpenCode fills project_path/directory but historically
+                // left cwd null — accept either for project scoping.
+                s.cwd.as_ref().or(s.project_path.as_ref()).is_some_and(|c| {
+                    flare_insights::config::path_within_any(std::path::Path::new(c), roots)
+                })
+            });
+        if found.is_some() || page_len < 50 {
+            return Ok(found);
+        }
+        offset += page_len;
+    }
+}
+
 impl super::AgentflareMcp {
     pub fn resume_impl(&self, req: ResumeRequest) -> Result<String, ErrorData> {
         let from_raw = req.from.as_deref().unwrap_or("auto");
@@ -87,39 +127,12 @@ impl super::AgentflareMcp {
             .ok()
             .filter(|v| !v.trim().is_empty());
         // Scope to this project: the session's cwd is the project dir or
-        // below it (worktrees live under it).
-        let project = std::env::current_dir().ok();
-        // Paginated: filters run per page so an eligible session past the
-        // first page isn't hidden by newer ineligible rows.
-        let picked = {
-            let mut offset = 0usize;
-            loop {
-                let page = store
-                    .list_sessions(50, offset)
-                    .map_err(|e| internal(format!("session list failed: {e}")))?;
-                let page_len = page.len();
-                let found = page
-                    .into_iter()
-                    .filter(|s| from == "auto" || s.source.as_str() == from)
-                    .filter(|s| match &current {
-                        Some(id) => &s.id != id,
-                        None => s.source.as_str() != target_canon,
-                    })
-                    .find(|s| {
-                        // OpenCode fills project_path/directory but historically
-                        // left cwd null — accept either for project scoping.
-                        let root = s.cwd.as_ref().or(s.project_path.as_ref());
-                        match (&project, root) {
-                            (Some(p), Some(c)) => std::path::Path::new(c).starts_with(p),
-                            _ => false,
-                        }
-                    });
-                if found.is_some() || page_len < 50 {
-                    break found;
-                }
-                offset += page_len;
-            }
-        };
+        // below any root naming it (junction/drive aliases, linked worktrees).
+        let roots = std::env::current_dir()
+            .ok()
+            .map(|cwd| crate::handoff::project_roots(&cwd))
+            .unwrap_or_default();
+        let picked = pick_latest(&store, &roots, &from, current.as_deref(), &target_canon)?;
         let picked = picked.ok_or_else(|| {
             invalid(format!(
                 "no resumable session from '{from_raw}' — run `agentflare insights sync` then `insights list` to find ids, or pass session explicitly"
@@ -746,5 +759,97 @@ mod tests {
             })
             .unwrap();
         assert!(out.contains("ses-prev"), "{out}");
+    }
+
+    fn ts(s: &str) -> chrono::DateTime<chrono::Utc> {
+        s.parse().unwrap()
+    }
+
+    /// Mirrors the reported Windows case: the agent ran from the junction
+    /// spelling (`C:\Users\me\workspace\repo`) while git — and every session
+    /// recorded by tools that resolve it — uses the real path (`D:/workspace/repo`).
+    /// Auto-pick must take the newest session across sources under either
+    /// spelling (or a `.worktrees/*` checkout), not the newest under one.
+    #[test]
+    fn auto_pick_orders_across_sources_and_path_aliases() {
+        use flare_insights::model::SessionSource as Src;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((repo, alias)) = crate::handoff::tests::aliased_repo(tmp.path()) else {
+            eprintln!("skipped: cannot create directory link");
+            return;
+        };
+        let roots = crate::handoff::project_roots(&alias);
+        let (real, via) = (repo.to_string_lossy(), alias.to_string_lossy());
+        let worktree = repo.join(".worktrees").join("feat");
+        let other = tmp.path().join("other-project");
+
+        let seed = |store: &flare_insights::store::InsightsStore,
+                    rows: &[(&str, Src, &str, String)]| {
+            for (id, src, at, cwd) in rows {
+                seed_session_in(store, id, src.clone(), ts(at), cwd.clone());
+            }
+        };
+        // What the user's DB held before today's session was synced.
+        let stale = [
+            (
+                "codex-old",
+                Src::Codex,
+                "2026-11-30T08:27:37.435Z",
+                via.to_string(),
+            ),
+            (
+                "claude-new",
+                Src::ClaudeCode,
+                "2026-11-30T18:10:43.261Z",
+                real.to_string(),
+            ),
+            (
+                "opencode-new",
+                Src::OpenCode,
+                "2026-11-30T18:05:04.564Z",
+                worktree.to_string_lossy().into(),
+            ),
+            (
+                "elsewhere",
+                Src::Codex,
+                "2026-12-03T00:00:00Z",
+                other.to_string_lossy().into(),
+            ),
+        ];
+        let store = flare_insights::store::InsightsStore::open_in_memory().unwrap();
+        seed(&store, &stale);
+
+        // Receiver is a source with no rows, so every source is foreign.
+        let pick = |store: &flare_insights::store::InsightsStore, from: &str, current| {
+            pick_latest(store, &roots, from, current, "antigravity")
+                .unwrap()
+                .map(|s| s.id)
+        };
+        // The newest in-project session wins across sources (not the old
+        // codex one), and the newer session from another project is ignored.
+        assert_eq!(pick(&store, "auto", None).as_deref(), Some("claude-new"));
+        assert_eq!(
+            pick(&store, "opencode", None).as_deref(),
+            Some("opencode-new")
+        );
+
+        // After `insights sync` picks up today's codex session (recorded under
+        // the junction spelling), it is the newest and must be chosen.
+        seed(
+            &store,
+            &[(
+                "codex-today",
+                Src::Codex,
+                "2026-12-02T05:59:15.224Z",
+                via.to_string(),
+            )],
+        );
+        assert_eq!(pick(&store, "auto", None).as_deref(), Some("codex-today"));
+        assert_eq!(pick(&store, "codex", None).as_deref(), Some("codex-today"));
+        // The calling session is skipped by id; next newest takes over.
+        assert_eq!(
+            pick(&store, "auto", Some("codex-today")).as_deref(),
+            Some("claude-new")
+        );
     }
 }

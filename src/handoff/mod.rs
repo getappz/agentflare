@@ -21,6 +21,53 @@ pub fn default_insights_db() -> PathBuf {
     flare_insights::config::insights_db_path()
 }
 
+/// Every root that names the project containing `cwd`, primary first
+/// (never empty): the git toplevel, its main checkout (so linked and
+/// `.worktrees/*` checkouts share a scope), and the uncanonicalized spelling
+/// of the toplevel reached through `cwd` — git resolves junctions and drive
+/// aliases, but agents record the cwd they were launched from
+/// (`C:\Users\me\ws\repo` vs `D:/ws/repo`).
+pub fn project_roots(cwd: &Path) -> Vec<PathBuf> {
+    let canon = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut roots = Vec::new();
+    match flare_git_core::branch::repo_toplevel(cwd) {
+        Some(top) => {
+            let top_canon = canon(&top);
+            roots.push(top);
+            // Closest ancestor of cwd that is the toplevel, as spelled in cwd.
+            roots.extend(
+                cwd.ancestors()
+                    .find(|a| canon(a) == top_canon)
+                    .map(Path::to_path_buf),
+            );
+            roots.extend(flare_git_core::branch::main_worktree_root(&roots[0]));
+            roots.push(top_canon);
+        }
+        None => {
+            roots.push(cwd.to_path_buf());
+            roots.push(canon(cwd));
+        }
+    }
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let seen = unique.iter().any(|u| {
+            flare_insights::config::path_within(&root, u)
+                && flare_insights::config::path_within(u, &root)
+        });
+        if !seen {
+            unique.push(root);
+        }
+    }
+    unique
+}
+
+/// Scope `config` to the project containing `cwd` (see [`project_roots`]).
+pub fn scope_to_project(config: &mut flare_insights::config::InsightsConfig, cwd: &Path) {
+    let mut roots = project_roots(cwd).into_iter();
+    config.project = roots.next();
+    config.project_aliases = roots.collect();
+}
+
 fn parse_verbosity(s: &str) -> Verbosity {
     match s {
         "minimal" => Verbosity::Minimal,
@@ -288,7 +335,7 @@ pub fn send(req: SendRequest) -> Result<SendOutcome, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -306,5 +353,95 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("cap"), "{err}");
+    }
+
+    /// Git repo at `<tmp>/real/repo` plus a directory alias `<tmp>/alias`
+    /// pointing at it (Windows junction / Unix symlink — the
+    /// `C:\Users\me\workspace\repo` vs `D:/workspace/repo` shape).
+    /// `None` when the platform refuses to create the link.
+    pub(crate) fn aliased_repo(tmp: &Path) -> Option<(PathBuf, PathBuf)> {
+        let repo = tmp.join("real").join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let alias = tmp.join("alias");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&alias)
+            .arg(&repo)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&repo, &alias).is_ok();
+        linked.then_some((repo, alias))
+    }
+
+    #[test]
+    fn project_roots_cover_junction_alias_and_subdir_cwd() {
+        use flare_insights::config::path_within_any;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((repo, alias)) = aliased_repo(tmp.path()) else {
+            eprintln!("skipped: cannot create directory link");
+            return;
+        };
+        let roots = project_roots(&alias.join("src"));
+        // Sessions record either spelling, at the root, below it, or in a
+        // `.worktrees/*` checkout.
+        for cwd in [
+            alias.clone(),
+            alias.join("src"),
+            alias.join(".worktrees").join("feat"),
+            repo.clone(),
+            repo.join(".worktrees").join("feat"),
+        ] {
+            assert!(path_within_any(&cwd, &roots), "{cwd:?} not in {roots:?}");
+        }
+        for cwd in [tmp.path().join("other"), tmp.path().join("real")] {
+            assert!(!path_within_any(&cwd, &roots), "{cwd:?} in {roots:?}");
+        }
+        // The alias is spelled as a root even though git reports the real path.
+        assert!(
+            roots
+                .iter()
+                .any(|r| flare_insights::config::path_within(&alias, r)
+                    && flare_insights::config::path_within(r, &alias)),
+            "{roots:?}"
+        );
+    }
+
+    /// `insights sync` with no explicit `project` scopes through this: it must
+    /// match sessions recorded under the alias as well as the git root.
+    #[test]
+    fn default_sync_scope_matches_alias_and_real_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((repo, alias)) = aliased_repo(tmp.path()) else {
+            eprintln!("skipped: cannot create directory link");
+            return;
+        };
+        let mut config = flare_insights::config::InsightsConfig::default();
+        scope_to_project(&mut config, &alias);
+        assert!(config.project.is_some());
+        for cwd in [&alias, &repo, &alias.join("src"), &repo.join(".worktrees")] {
+            assert!(
+                config.matches_project(cwd.to_str()),
+                "{cwd:?} outside {:?} + {:?}",
+                config.project,
+                config.project_aliases
+            );
+        }
+        assert!(!config.matches_project(tmp.path().join("other").to_str()));
+    }
+
+    #[test]
+    fn project_roots_of_non_git_dir_is_the_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(project_roots(tmp.path())[0], tmp.path().to_path_buf());
     }
 }

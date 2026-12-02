@@ -95,6 +95,68 @@ fn jsonl_sources_exclude_other_and_unknown_projects() {
     }
 }
 
+/// A session recorded under an alias spelling of the project (junction/drive
+/// alias) is invisible to a sync scoped to the git-resolved root alone, and
+/// found once the alias is part of the scope.
+#[test]
+fn jsonl_sources_find_sessions_recorded_under_a_project_alias() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real").join("repo");
+    let alias = tmp.path().join("alias").join("repo");
+    for (name, cwd) in [
+        ("via-real", real.join("src")),
+        ("via-alias", alias.clone()),
+        ("other", tmp.path().join("other")),
+    ] {
+        let value = serde_json::json!({"type":"user", "role":"user", "cwd":cwd,
+            "message":{"role":"user", "content":"hello"},
+            "payload":{"role":"user", "content":"hello", "cwd":cwd}});
+        std::fs::write(
+            tmp.path().join(format!("{name}.jsonl")),
+            format!("{value}\n"),
+        )
+        .unwrap();
+    }
+    let mut config = InsightsConfig {
+        sources: [
+            ("claude_code".into(), tmp.path().to_path_buf()),
+            ("codex".into(), tmp.path().to_path_buf()),
+        ]
+        .into(),
+        project: Some(real),
+        ..Default::default()
+    };
+    let ids = |config: &InsightsConfig, adapter: &dyn Adapter| {
+        let bundle = adapter
+            .scan(config, &FileCursors::default(), &mut |_, _| {})
+            .unwrap();
+        let mut ids: Vec<_> = bundle.sessions.into_iter().map(|s| s.id).collect();
+        ids.sort();
+        ids
+    };
+    let adapters = [
+        &flare_insights::ingest::claude::ClaudeAdapter as &dyn Adapter,
+        &flare_insights::ingest::codex::CodexAdapter,
+    ];
+    for adapter in adapters {
+        assert_eq!(
+            ids(&config, adapter),
+            ["via-real"],
+            "{}",
+            adapter.source_name()
+        );
+    }
+    config.project_aliases = vec![alias];
+    for adapter in adapters {
+        assert_eq!(
+            ids(&config, adapter),
+            ["via-alias", "via-real"],
+            "{}",
+            adapter.source_name()
+        );
+    }
+}
+
 #[test]
 fn scoped_opencode_finds_an_older_session_beyond_the_global_limit() {
     let tmp = tempfile::tempdir().unwrap();
