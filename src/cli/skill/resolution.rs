@@ -1,5 +1,6 @@
 use super::*;
 use skill::types::{ParsedSource, Skill, SourceType};
+use skill_registry::MatchMode;
 
 pub(crate) fn github_source(input: &str) -> Option<ParsedSource> {
     // A URL copied from the browser may carry ?query or #fragment; in the

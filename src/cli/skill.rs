@@ -1107,6 +1107,8 @@ mod tests {
 
     #[test]
     fn catalog_search_respects_match_mode() {
+        use skill_registry::MatchMode;
+
         crate::paths::test_support::with_temp_home(|| {
             let reg = tempfile::tempdir().unwrap();
             write_fixture_skill(reg.path(), "rust-tools", "Rust tooling");
