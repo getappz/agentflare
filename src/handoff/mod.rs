@@ -33,14 +33,15 @@ pub fn project_roots(cwd: &Path) -> Vec<PathBuf> {
     match flare_git_core::branch::repo_toplevel(cwd) {
         Some(top) => {
             let top_canon = canon(&top);
+            let main = flare_git_core::branch::main_worktree_root(&top).map(|root| canon(&root));
             roots.push(top);
-            // Closest ancestor of cwd that is the toplevel, as spelled in cwd.
-            roots.extend(
-                cwd.ancestors()
-                    .find(|a| canon(a) == top_canon)
-                    .map(Path::to_path_buf),
-            );
-            roots.extend(flare_git_core::branch::main_worktree_root(&roots[0]));
+            for ancestor in cwd.ancestors() {
+                let canonical = canon(ancestor);
+                if canonical == top_canon || main.as_ref() == Some(&canonical) {
+                    roots.push(ancestor.to_path_buf());
+                }
+            }
+            roots.extend(main);
             roots.push(top_canon);
         }
         None => {
@@ -360,6 +361,8 @@ pub(crate) mod tests {
     /// `C:\Users\me\workspace\repo` vs `D:/workspace/repo` shape).
     /// `None` when the platform refuses to create the link.
     pub(crate) fn aliased_repo(tmp: &Path) -> Option<(PathBuf, PathBuf)> {
+        // Windows runners can supply TEMP with an 8.3 component.
+        let tmp = dunce::canonicalize(tmp).unwrap();
         let repo = tmp.join("real").join("repo");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         let init = std::process::Command::new("git")
@@ -413,6 +416,51 @@ pub(crate) mod tests {
                 .any(|r| flare_insights::config::path_within(&alias, r)
                     && flare_insights::config::path_within(r, &alias)),
             "{roots:?}"
+        );
+    }
+
+    #[test]
+    fn project_roots_include_main_checkout_alias_from_linked_worktree() {
+        use flare_insights::config::path_within_any;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((repo, alias)) = aliased_repo(tmp.path()) else {
+            eprintln!("skipped: cannot create directory link");
+            return;
+        };
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ]);
+        git(&["worktree", "add", "--detach", ".worktrees/test"]);
+
+        let roots = project_roots(&alias.join(".worktrees/test"));
+        assert!(
+            path_within_any(&alias, &roots),
+            "{alias:?} missing from {roots:?}"
+        );
+        assert!(
+            path_within_any(&repo, &roots),
+            "{repo:?} missing from {roots:?}"
         );
     }
 

@@ -40,6 +40,9 @@ impl InsightsConfig {
     }
 
     pub fn cursor_source(&self, source: &str) -> String {
+        if self.project.is_none() {
+            return source.to_string();
+        }
         // The key spans every root: widening the scope must not reuse a cursor
         // that already skipped files outside the narrower one.
         let mut keys: Vec<String> = self
@@ -48,10 +51,9 @@ impl InsightsConfig {
             .collect();
         keys.sort();
         keys.dedup();
-        if keys.is_empty() {
-            source.to_string()
-        } else {
-            format!("{source}:project:{}", keys.join("|"))
+        match keys.as_slice() {
+            [root] => format!("{source}:project:{root}"),
+            _ => format!("{source}:projects:{keys:?}"),
         }
     }
 }
@@ -431,7 +433,6 @@ mod tests {
         assert_ne!(config.cursor_source("codex"), narrow_key);
         // Global scope is unaffected.
         config.project = None;
-        config.project_aliases.clear();
         assert!(config.matches_project(None));
         assert_eq!(config.cursor_source("codex"), "codex");
     }
