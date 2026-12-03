@@ -61,11 +61,17 @@ async fn clone_repo(url: &str, git_ref: Option<&str>) -> Result<tempfile::TempDi
     let output = output.map_err(fail)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let auth = ["Authentication failed", "could not read Username", "Repository not found"]
-            .iter()
-            .any(|s| stderr.contains(s));
+        let auth = [
+            "Authentication failed",
+            "could not read Username",
+            "Repository not found",
+        ]
+        .iter()
+        .any(|s| stderr.contains(s));
         return Err(fail(if auth {
-            format!("authentication failed or repository not found; for private repos check `gh auth status`: {stderr}")
+            format!(
+                "authentication failed or repository not found; for private repos check `gh auth status`: {stderr}"
+            )
         } else {
             stderr
         }));
@@ -270,15 +276,12 @@ pub(crate) async fn ensure_installed(
     // Only an explicit `@NAME` is known before cloning. A directory or repo
     // name can differ from the frontmatter name, so it must not pick a
     // registry skill on its own.
-    if let Some(name) = filter {
-        if !is_plain_skill_name(name) {
-            return Err(SkillError::InvalidSource(
-                "invalid GitHub skill name".into(),
-            ));
-        }
-        if let Some(hit) = registry_or_fallback(name).await {
-            return Ok(hit);
-        }
+    // A display name may hold spaces, so only a plain name goes to the
+    // registry; any `@NAME` is still matched against the cloned skills.
+    if let Some(name) = filter.filter(|n| is_plain_skill_name(n))
+        && let Some(hit) = registry_or_fallback(name).await
+    {
+        return Ok(hit);
     }
     let hint = filter
         .or_else(|| source.subpath.as_deref()?.rsplit('/').next())
@@ -290,7 +293,12 @@ pub(crate) async fn ensure_installed(
     // Matched like skills.sh `--skill`: case-insensitive, name or display name.
     // A `<name>-skills` repo's entry skill is usually `<name>`.
     let find = |n: &str| skill::skills::filter_skills(&skills, &[n.to_owned()]).pop();
-    let primary = find(hint).or_else(|| hint.strip_suffix("-skills").and_then(find));
+    let primary = find(hint).or_else(|| {
+        filter
+            .is_none()
+            .then(|| hint.strip_suffix("-skills").and_then(find))
+            .flatten()
+    });
     // Like skills.sh `add -y`: `@*`, or a source holding several skills with
     // no `@NAME`, installs all of them; the primary one is returned to load.
     if wildcard || (filter.is_none() && skills.len() > 1) {
