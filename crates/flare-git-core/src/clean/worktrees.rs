@@ -25,6 +25,30 @@ fn rel_label(root: &Path, path: &Path) -> String {
 /// Why a merged worktree still cannot be removed, if anything. Used at scan
 /// and again at apply, so a worktree that was dirtied, entered, locked or
 /// claimed after the plan is refused the same way.
+/// The git operation paused in this worktree, if any. Unreadable state counts
+/// as one in progress, so cleanup errs on keeping the worktree.
+fn in_progress_operation(path: &Path) -> Option<&'static str> {
+    const STATE: [(&str, &str); 6] = [
+        ("BISECT_LOG", "bisect"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ];
+    let mut args = vec!["rev-parse"];
+    for (file, _) in STATE {
+        args.extend(["--git-path", file]);
+    }
+    let Ok(out) = run_in(path, &args) else {
+        return Some("unknown git operation");
+    };
+    out.lines()
+        .zip(STATE)
+        .find(|(p, _)| path.join(p).exists())
+        .map(|(_, (_, op))| op)
+}
+
 pub(super) fn blocker(
     live: &[LiveProc],
     claimed_items: &HashSet<String>,
@@ -55,6 +79,11 @@ pub(super) fn blocker(
             });
         }
         Err(e) => return Some(format!("cannot read status: {e}")),
+    }
+    // A paused bisect/rebase/merge leaves a clean, detached tree; its state
+    // lives in the worktree's git dir, which `git worktree remove` deletes.
+    if let Some(op) = in_progress_operation(path) {
+        return Some(format!("{op} in progress"));
     }
     if let Some(p) = occupant(path, live) {
         return Some(format!("live process: {} (pid {})", p.name, p.pid));
@@ -287,6 +316,21 @@ mod tests {
             reason_for(&skipped, "task/7"),
             "uncommitted changes · 1 untracked file(s)"
         );
+    }
+
+    #[test]
+    fn paused_bisect_in_a_detached_worktree_blocks_removal() {
+        let repo = init_repo_with_branch("master");
+        let wt = repo.path.join("bisecting");
+        run_in(
+            &repo.path,
+            &["worktree", "add", "--detach", wt.to_str().unwrap()],
+        )
+        .unwrap();
+        run_in(&wt, &["bisect", "start"]).unwrap();
+        let (items, skipped) = plan(&repo, &HashSet::new(), &[]);
+        assert!(items.iter().all(|i| i.kind != Kind::Worktree), "{items:?}");
+        assert_eq!(reason_for(&skipped, "bisecting"), "bisect in progress");
     }
 
     #[test]
