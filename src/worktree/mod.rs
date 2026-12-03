@@ -1540,13 +1540,14 @@ pub fn push_and_open_pr(
     let client = match crate::github::Client::new() {
         Ok(c) => c,
         Err(e) => {
+            let safe = e.log_safe();
             eprintln!(
-                "worktree: no GitHub credentials, skipping PR for item {}: {e}",
+                "worktree: no GitHub credentials, skipping PR for item {}: {safe}",
                 item.id
             );
             return PrOutcome::NoPrPossible {
                 pushed: true,
-                reason: format!("no GitHub credentials: {e}"),
+                reason: format!("no GitHub credentials: {safe}"),
             };
         }
     };
