@@ -380,7 +380,9 @@ mod tests {
             &["update-ref", "refs/remotes/origin/main", "HEAD"],
         )
         .unwrap();
-        let native_pattern = wt.to_string_lossy().into_owned();
+        // Canonical, as labels are: the temp dir may be an 8.3 short path
+        // (`RUNNER~1` on CI) that canonicalizes to its long form.
+        let native_pattern = paths::canonical(&wt).to_string_lossy().into_owned();
         let mut opts = git_opts();
         opts.exclude.push(native_pattern.clone());
         assert!(scan_repo(&repo.path, &opts).items.is_empty());
