@@ -53,12 +53,26 @@ pub struct InsightsStore {
     pub(crate) conn: Connection,
 }
 
+fn register_functions(conn: &Connection) -> Result<(), StoreError> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "insights_norm_path",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let arg = ctx.get::<Option<String>>(0)?;
+            Ok(arg.map(|s| crate::config::normalize_path_str(&s)))
+        },
+    )?;
+    Ok(())
+}
+
 impl InsightsStore {
     /// Inspect an existing index without creating it or running migrations.
     pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
-        Ok(Self {
-            conn: Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?,
-        })
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        register_functions(&conn)?;
+        Ok(Self { conn })
     }
 
     pub fn open(path: &Path) -> Result<Self, StoreError> {
@@ -66,12 +80,14 @@ impl InsightsStore {
             std::fs::create_dir_all(parent)?;
         }
         let mut conn = Connection::open(path)?;
+        register_functions(&conn)?;
         migrate(&mut conn)?;
         Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let mut conn = Connection::open_in_memory()?;
+        register_functions(&conn)?;
         migrate(&mut conn)?;
         Ok(Self { conn })
     }

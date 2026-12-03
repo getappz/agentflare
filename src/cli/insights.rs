@@ -493,6 +493,7 @@ fn run_search(db: PathBuf, args: SearchArgs) {
         offset: 0,
         include_files: true,
         include_tools: true,
+        ..Default::default()
     };
     let res = flare_insights::search::search(&store, &opts).unwrap_or_default();
     if args.json {
@@ -719,6 +720,7 @@ fn run_forensics(db: PathBuf, args: ForensicsArgs) {
         project_prefix: args.project,
         source: args.source,
         session_id: args.session,
+        ..Default::default()
     };
     let report = flare_insights::forensics::compute(&store, &opts, chrono::Utc::now())
         .unwrap_or_else(|e| {
@@ -750,6 +752,7 @@ fn run_discover(db: PathBuf, args: DiscoverArgs) {
         min_sessions: args.min_sessions,
         min_count: args.min_count,
         jaccard_threshold: flare_insights::discover::DEFAULT_JACCARD_THRESHOLD,
+        ..Default::default()
     };
     let report =
         flare_insights::discover::mine(&store, &opts, chrono::Utc::now()).unwrap_or_else(|e| {

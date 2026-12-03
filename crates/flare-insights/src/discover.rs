@@ -58,6 +58,7 @@ pub fn member_key(text: &str) -> String {
 pub struct DiscoverOptions {
     pub days: u32,
     pub project_prefix: Option<String>,
+    pub project_aliases: Vec<String>,
     pub min_sessions: usize,
     pub min_count: usize,
     pub jaccard_threshold: f64,
@@ -68,6 +69,7 @@ impl Default for DiscoverOptions {
         Self {
             days: 30,
             project_prefix: None,
+            project_aliases: Vec::new(),
             min_sessions: 2,
             min_count: 3,
             jaccard_threshold: DEFAULT_JACCARD_THRESHOLD,
@@ -289,7 +291,13 @@ pub fn mine(
     now: DateTime<Utc>,
 ) -> anyhow::Result<Report<Vec<Proposal>>> {
     let since = now.checked_sub_signed(Duration::days(opts.days as i64));
-    let sessions = store.sessions_in_window(since, None, opts.project_prefix.as_deref(), None)?;
+    let roots: Vec<&str> = opts
+        .project_prefix
+        .as_deref()
+        .into_iter()
+        .chain(opts.project_aliases.iter().map(String::as_str))
+        .collect();
+    let sessions = store.sessions_in_window_roots(since, None, &roots, None)?;
     let by_id: HashMap<&str, &Session> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
     let mut ids: Vec<&str> = by_id.keys().copied().collect();
     ids.sort_unstable();

@@ -61,7 +61,7 @@ impl InsightsConfig {
 /// True when `path` is `root` or below it, ignoring Windows separator, drive
 /// case and `\\?\` spelling differences (Unix paths stay case-sensitive).
 pub fn path_within(path: &Path, root: &Path) -> bool {
-    normalized_path(path).starts_with(normalized_path(root))
+    path_within_str(&path.to_string_lossy(), &root.to_string_lossy())
 }
 
 /// [`path_within`] against any of `roots`.
@@ -69,34 +69,101 @@ pub fn path_within_any<'a>(path: &Path, roots: impl IntoIterator<Item = &'a Path
     roots.into_iter().any(|root| path_within(path, root))
 }
 
-fn normalized_path(path: &Path) -> PathBuf {
-    // Do not open unrelated or unavailable project paths just to compare them.
-    let path = path.to_string_lossy().into_owned();
-    let path = if cfg!(windows) {
-        path.replace('\\', "/")
+fn is_windows_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || raw.starts_with(r"\\")
+        || raw.starts_with("//")
+        || (cfg!(windows) && raw.contains('\\'))
+}
+
+/// Normalize a path string for comparison and SQL prefix matching.
+///
+/// Windows paths (drive-letter, UNC/`\\?\`, or backslash-separated on Windows)
+/// treat `\` and `/` as equivalent, ignore `\\?\` / `\\?\UNC\` verbatim prefixes,
+/// ignore trailing separators, fold case, and resolve `.`/`..` components.
+/// Non-Windows paths keep case and backslashes intact while resolving `.`/`..`
+/// and trailing `/`.
+pub fn normalize_path_str(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let windows = is_windows_path(raw);
+    let owned;
+    let s = if windows {
+        let slashed = raw.replace('\\', "/");
+        let stripped = if slashed.len() >= 8 && slashed[..8].eq_ignore_ascii_case("//?/unc/") {
+            format!("//{}", &slashed[8..])
+        } else if let Some(rest) = slashed.strip_prefix("//?/") {
+            rest.to_string()
+        } else {
+            slashed
+        };
+        owned = stripped.to_lowercase();
+        owned.as_str()
     } else {
-        path
+        raw
     };
-    let path = if let Some(unc) = path.strip_prefix("//?/UNC/") {
-        format!("//{unc}")
+
+    let bytes = s.as_bytes();
+    let (prefix, rest) = if windows && s.starts_with("//") {
+        ("//", s.trim_start_matches('/'))
+    } else if windows && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.get(2) == Some(&b'/') {
+            (&s[..3], &s[3..])
+        } else {
+            (&s[..2], &s[2..])
+        }
+    } else if let Some(after) = s.strip_prefix('/') {
+        ("/", after)
     } else {
-        path.strip_prefix("//?/").unwrap_or(&path).to_string()
+        ("", s)
     };
-    let path = if cfg!(windows) {
-        path.to_lowercase()
-    } else {
-        path
-    };
-    let mut normalized = PathBuf::new();
-    for component in Path::new(&path).components() {
-        match component {
-            std::path::Component::ParentDir => {
-                normalized.pop();
+
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else if prefix.is_empty() {
+                    parts.push("..");
+                }
             }
-            _ => normalized.push(component.as_os_str()),
+            _ => parts.push(seg),
         }
     }
-    normalized
+    if parts.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}{}", parts.join("/"))
+    }
+}
+
+/// True when `path` is `root` or a descendant of `root` on a path-component
+/// boundary, using [`normalize_path_str`] on both sides.
+pub fn path_within_str(path: &str, root: &str) -> bool {
+    let p = normalize_path_str(path);
+    let r = normalize_path_str(root);
+    if r.is_empty() {
+        return false;
+    }
+    if p == r {
+        return true;
+    }
+    if r == "/" {
+        return p.starts_with('/');
+    }
+    if r.ends_with('/') {
+        return p.starts_with(&r);
+    }
+    p.starts_with(&r) && p.as_bytes().get(r.len()) == Some(&b'/')
+}
+
+fn normalized_path(path: &Path) -> PathBuf {
+    // Do not open unrelated or unavailable project paths just to compare them.
+    PathBuf::from(normalize_path_str(&path.to_string_lossy()))
 }
 
 /// Home for source discovery. Prefer `$HOME`, then `$USERPROFILE` (Windows),
@@ -462,6 +529,50 @@ mod tests {
         ] {
             assert!(!config.matches_project(Some(path)), "{path}");
         }
+    }
+
+    #[test]
+    fn normalize_path_str_and_path_within_str_rules() {
+        // Windows paths: forward/backslash, drive case, trailing sep, verbatim \\?\.
+        assert_eq!(
+            normalize_path_str(r"D:\workspace\sarvo-poos\"),
+            "d:/workspace/sarvo-poos"
+        );
+        assert_eq!(
+            normalize_path_str("d:/Workspace/Sarvo-Poos/"),
+            "d:/workspace/sarvo-poos"
+        );
+        assert_eq!(
+            normalize_path_str(r"\\?\D:\workspace\sarvo-poos\"),
+            "d:/workspace/sarvo-poos"
+        );
+        assert_eq!(
+            normalize_path_str(r"\\?\UNC\server\share\repo\"),
+            "//server/share/repo"
+        );
+        assert_eq!(normalize_path_str(r"D:\"), "d:/");
+
+        assert!(path_within_str(
+            r"D:\workspace\sarvo-poos",
+            "d:/workspace/sarvo-poos/"
+        ));
+        assert!(path_within_str(
+            "D:/workspace/sarvo-poos/.worktrees/x",
+            r"\\?\D:\workspace\sarvo-poos\"
+        ));
+        assert!(!path_within_str(
+            r"D:\workspace\sarvo-poos-old",
+            "D:/workspace/sarvo-poos"
+        ));
+        assert!(path_within_str(r"D:\workspace\sarvo-poos", r"D:\"));
+        assert!(!path_within_str(r"C:\workspace\sarvo-poos", r"D:\"));
+
+        // Non-Windows paths keep case sensitivity and component boundaries.
+        assert_eq!(normalize_path_str("/w/my_proj/"), "/w/my_proj");
+        assert_eq!(normalize_path_str("/w/MY_PROJ/"), "/w/MY_PROJ");
+        assert!(path_within_str("/w/my_proj/sub", "/w/my_proj/"));
+        assert!(!path_within_str("/w/MY_PROJ/sub", "/w/my_proj"));
+        assert!(!path_within_str("/w/my_proj-old", "/w/my_proj"));
     }
 
     #[test]

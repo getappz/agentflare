@@ -615,3 +615,250 @@ fn forensic_aggregate_rows_have_retrievable_pages() {
         second["data"]["body"][0]["value"][0]["hash"]
     );
 }
+
+#[test]
+fn default_project_resolves_aliases_and_normalizes_separators_across_actions() {
+    let _l = agent_registry::detect::PATH_LOCK.lock().unwrap();
+    let (tmp, mut s) = harness();
+    let Some((repo, alias)) = crate::handoff::tests::aliased_repo(tmp.path()) else {
+        eprintln!("skipped: cannot create directory link");
+        return;
+    };
+    let db = tmp.path().join("i.db");
+    let store = flare_insights::store::InsightsStore::open(&db).unwrap();
+
+    let real_bs = repo.to_string_lossy().replace('/', "\\");
+    let real_fs = repo.to_string_lossy().replace('\\', "/");
+    let alias_bs = alias.to_string_lossy().replace('/', "\\");
+    let wt_fs = repo
+        .join(".worktrees")
+        .join("feat")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let sibling_bs = tmp
+        .path()
+        .join(format!(
+            "{}-old",
+            repo.file_name().unwrap().to_string_lossy()
+        ))
+        .to_string_lossy()
+        .replace('/', "\\");
+
+    let claude_transcript_dir = tmp
+        .path()
+        .join(".claude")
+        .join("projects")
+        .join("D--workspace-repo")
+        .to_string_lossy()
+        .into_owned();
+
+    let seed_row = |id: &str, src: SessionSource, cwd: String, project_path: Option<String>| {
+        store
+            .upsert_session(&Session {
+                id: id.into(),
+                source: src,
+                project: "repo".into(),
+                project_path,
+                title: Some(format!("session {id}")),
+                model: None,
+                status: SessionStatus::Completed,
+                awaiting_reason: None,
+                started_at: None,
+                updated_at: chrono::Utc::now(),
+                ended_at: None,
+                duration_secs: None,
+                tokens: TokenUsage {
+                    input: 10,
+                    output: 5,
+                    cache_read: 0,
+                    cache_write: 0,
+                    reasoning: 0,
+                },
+                cost: None,
+                cost_basis: CostBasis::Unknown,
+                pricing_key: None,
+                turn_count: 1,
+                tool_call_count: 0,
+                subagent_count: 0,
+                tags: vec![],
+                starred: false,
+                pid: None,
+                cwd: Some(cwd),
+            })
+            .unwrap();
+        store
+            .upsert_turns_batch(&[Turn {
+                id: format!("{id}-t0"),
+                session_id: id.into(),
+                seq: 0,
+                user_text: Some(
+                    "repeat this exact distinct prompt across sessions for insights".into(),
+                ),
+                assistant_text: Some("ok".into()),
+                started_at: Some(chrono::Utc::now()),
+                ended_at: None,
+                tokens: None,
+                cost_usd: None,
+            }])
+            .unwrap();
+    };
+
+    seed_row(
+        "ses-real-bs",
+        SessionSource::ClaudeCode,
+        real_bs.clone(),
+        Some(claude_transcript_dir),
+    );
+    seed_row(
+        "ses-real-fs",
+        SessionSource::OpenCode,
+        real_fs.clone(),
+        None,
+    );
+    seed_row(
+        "ses-alias",
+        SessionSource::Codex,
+        alias_bs,
+        Some(alias.to_string_lossy().into()),
+    );
+    seed_row("ses-wt", SessionSource::ClaudeCode, wt_fs, None);
+    seed_row("ses-sibling", SessionSource::ClaudeCode, sibling_bs, None);
+
+    s.worktree_repo_root_override = Some(alias.clone());
+    let _g = Db::set(&db);
+
+    // Default project (None): recall by session_id must match real_bs, real_fs, alias, wt, not sibling.
+    for id in ["ses-real-bs", "ses-real-fs", "ses-alias", "ses-wt"] {
+        let out = s
+            .insights_impl(InsightsRequest {
+                action: "recall".into(),
+                session_id: Some(id.into()),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("recall {id} failed: {e}"));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["data"]["session"]["id"], id);
+    }
+    assert!(
+        s.insights_impl(InsightsRequest {
+            action: "recall".into(),
+            session_id: Some("ses-sibling".into()),
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // list, search, stats, forensics, discover, export, handoff under default project.
+    let listed: serde_json::Value = serde_json::from_str(
+        &s.insights_impl(InsightsRequest {
+            action: "list".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let mut list_ids: Vec<_> = listed["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    list_ids.sort();
+    assert_eq!(
+        list_ids,
+        vec!["ses-alias", "ses-real-bs", "ses-real-fs", "ses-wt"]
+    );
+
+    let searched: serde_json::Value = serde_json::from_str(
+        &s.insights_impl(InsightsRequest {
+            action: "search".into(),
+            query: Some("distinct prompt".into()),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let mut hit_ids: Vec<_> = searched["data"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["session"]["id"].as_str().unwrap())
+        .collect();
+    hit_ids.sort();
+    assert_eq!(
+        hit_ids,
+        vec!["ses-alias", "ses-real-bs", "ses-real-fs", "ses-wt"]
+    );
+
+    let stats: serde_json::Value = serde_json::from_str(
+        &s.insights_impl(InsightsRequest {
+            action: "stats".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stats["data"]["total_sessions"], 4);
+
+    let forensics: serde_json::Value = serde_json::from_str(
+        &s.insights_impl(InsightsRequest {
+            action: "forensics".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(forensics["data"]["coverage"]["sessions_in_window"], 4);
+
+    let discover: serde_json::Value = serde_json::from_str(
+        &s.insights_impl(InsightsRequest {
+            action: "discover".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(discover["data"]["coverage"]["sessions_in_window"], 4);
+
+    assert!(
+        s.insights_impl(InsightsRequest {
+            action: "export".into(),
+            session_id: Some("ses-real-bs".into()),
+            ..Default::default()
+        })
+        .is_ok()
+    );
+    assert!(
+        s.insights_impl(InsightsRequest {
+            action: "handoff".into(),
+            session_id: Some("ses-real-bs".into()),
+            ..Default::default()
+        })
+        .is_ok()
+    );
+
+    // Explicit forward-slash and trailing-slash project filters also match.
+    for explicit in [real_fs.clone(), format!("{real_fs}/")] {
+        let out: serde_json::Value = serde_json::from_str(
+            &s.insights_impl(InsightsRequest {
+                action: "list".into(),
+                project: Some(explicit.clone()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let mut ids: Vec<_> = out["data"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["id"].as_str().unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["ses-real-bs", "ses-real-fs", "ses-wt"],
+            "{explicit}"
+        );
+    }
+}
