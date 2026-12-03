@@ -1,5 +1,4 @@
 use clap::{Args, Subcommand};
-use skill::git::clone_repo;
 use skill::skills::discover_skills;
 use skill::source::parse_source;
 use skill::types::DiscoverOptions;
