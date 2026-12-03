@@ -21,6 +21,7 @@ const MIN_TEXT_CHARS: usize = 15;
 pub struct ForensicsOptions {
     pub days: u32,
     pub project_prefix: Option<String>,
+    pub project_aliases: Vec<String>,
     pub source: Option<String>,
     pub session_id: Option<String>,
 }
@@ -30,6 +31,7 @@ impl Default for ForensicsOptions {
         Self {
             days: 7,
             project_prefix: None,
+            project_aliases: Vec::new(),
             source: None,
             session_id: None,
         }
@@ -134,10 +136,16 @@ pub fn compute(
     // A huge `days` (reachable from the API query string) must not panic on overflow:
     // past the calendar's range it means "no lower bound".
     let since = now.checked_sub_signed(Duration::days(opts.days as i64));
-    let sessions = store.sessions_in_window(
+    let roots: Vec<&str> = opts
+        .project_prefix
+        .as_deref()
+        .into_iter()
+        .chain(opts.project_aliases.iter().map(String::as_str))
+        .collect();
+    let sessions = store.sessions_in_window_roots(
         since,
         opts.source.as_deref(),
-        opts.project_prefix.as_deref(),
+        &roots,
         opts.session_id.as_deref(),
     )?;
     let by_id: HashMap<&str, &Session> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();

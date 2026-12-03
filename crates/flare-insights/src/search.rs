@@ -6,6 +6,7 @@ pub struct SearchOptions {
     pub query: String,
     pub source: Option<String>,
     pub project: Option<String>,
+    pub project_aliases: Vec<String>,
     pub limit: usize,
     pub offset: usize,
     pub include_files: bool,
@@ -18,6 +19,7 @@ impl Default for SearchOptions {
             query: String::new(),
             source: None,
             project: None,
+            project_aliases: Vec::new(),
             limit: 20,
             offset: 0,
             include_files: true,
@@ -29,9 +31,15 @@ impl Default for SearchOptions {
 /// Search turns and enabled retained evidence; one hit per matching session.
 pub fn search(store: &InsightsStore, opts: &SearchOptions) -> anyhow::Result<Vec<SearchHit>> {
     if opts.query.trim().is_empty() {
-        let sessions = store.list_sessions_filtered(
+        let roots: Vec<&str> = opts
+            .project
+            .as_deref()
+            .into_iter()
+            .chain(opts.project_aliases.iter().map(String::as_str))
+            .collect();
+        let sessions = store.list_sessions_filtered_roots(
             opts.source.as_deref(),
-            opts.project.as_deref(),
+            &roots,
             opts.limit,
             opts.offset,
         )?;
@@ -49,6 +57,7 @@ pub fn search(store: &InsightsStore, opts: &SearchOptions) -> anyhow::Result<Vec
     let f = SearchFilters {
         source: opts.source.clone(),
         project_prefix: opts.project.clone(),
+        project_aliases: opts.project_aliases.clone(),
         since: None,
         limit: opts.limit,
         offset: opts.offset,

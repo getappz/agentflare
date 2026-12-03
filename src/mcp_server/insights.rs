@@ -206,7 +206,11 @@ fn report_page(data: &mut Value, req: &InsightsRequest) {
 
 impl super::AgentflareMcp {
     pub fn insights_impl(&self, req: InsightsRequest) -> Result<String, ErrorData> {
-        Self::insights_execute(req, &self.insights_services)
+        let default_cwd = self
+            .worktree_repo_root_override
+            .clone()
+            .or_else(|| std::env::current_dir().ok());
+        Self::insights_execute_in(req, &self.insights_services, default_cwd.as_deref())
     }
 
     pub(super) fn insights_execute(
@@ -214,6 +218,17 @@ impl super::AgentflareMcp {
         services: &std::sync::Mutex<
             std::collections::BTreeMap<String, super::insights_manage::Service>,
         >,
+    ) -> Result<String, ErrorData> {
+        let cwd = std::env::current_dir().ok();
+        Self::insights_execute_in(req, services, cwd.as_deref())
+    }
+
+    pub(super) fn insights_execute_in(
+        req: InsightsRequest,
+        services: &std::sync::Mutex<
+            std::collections::BTreeMap<String, super::insights_manage::Service>,
+        >,
+        default_cwd: Option<&std::path::Path>,
     ) -> Result<String, ErrorData> {
         if req.since_days.is_some_and(|d| d > 36_500) || req.prune_days.is_some_and(|d| d > 36_500)
         {
@@ -261,13 +276,33 @@ impl super::AgentflareMcp {
         }
         let store = InsightsStore::open_read_only(&db)
             .map_err(|e| internal(format!("cannot open insights DB at {}: {e}", db.display())))?;
-        let project = match req.project.as_deref().map(str::trim) {
-            Some("*") => None,
-            Some(p) if !p.is_empty() => Some(p.to_string()),
-            _ => std::env::current_dir()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned()),
+        let project_roots: Vec<String> = match req.project.as_deref().map(str::trim) {
+            Some("*") => Vec::new(),
+            Some(p) if !p.is_empty() => {
+                let mut roots = vec![p.to_string()];
+                if let Ok(canon) = dunce::canonicalize(p) {
+                    let canon_str = canon.to_string_lossy().into_owned();
+                    let same = flare_insights::config::path_within_str(&canon_str, p)
+                        && flare_insights::config::path_within_str(p, &canon_str);
+                    if !same {
+                        roots.push(canon_str);
+                    }
+                }
+                roots
+            }
+            _ => default_cwd
+                .map(|cwd| {
+                    crate::handoff::project_roots(cwd)
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
         };
+        let project_refs: Vec<&str> = project_roots.iter().map(String::as_str).collect();
+        let mut roots_iter = project_roots.clone().into_iter();
+        let project = roots_iter.next();
+        let project_aliases: Vec<String> = roots_iter.collect();
         let source = req
             .source
             .as_deref()
@@ -281,9 +316,9 @@ impl super::AgentflareMcp {
                 let limit = req.limit.unwrap_or(20).clamp(1, MAX_SEARCH_LIMIT);
                 let offset = req.offset.unwrap_or(0);
                 let sessions = store
-                    .list_sessions_filtered(
+                    .list_sessions_filtered_roots(
                         source.as_deref(),
-                        project.as_deref(),
+                        &project_refs,
                         limit + 1,
                         offset,
                     )
@@ -300,16 +335,14 @@ impl super::AgentflareMcp {
                             .map(|d| chrono::Utc::now() - chrono::Duration::days(i64::from(d))),
                         source,
                         project_prefix: project,
+                        project_aliases,
                     })
                     .map_err(internal)?,
             )
             .map_err(internal)?,
-            "export" | "handoff" => super::insights_manage::document(
-                &store,
-                &req,
-                source.as_deref(),
-                project.as_deref(),
-            )?,
+            "export" | "handoff" => {
+                super::insights_manage::document(&store, &req, source.as_deref(), &project_refs)?
+            }
             "search" => {
                 let query = req.query.clone().unwrap_or_default();
                 if query.trim().is_empty() {
@@ -321,6 +354,7 @@ impl super::AgentflareMcp {
                         query,
                         source,
                         project,
+                        project_aliases,
                         limit: req.limit.unwrap_or(20).min(MAX_SEARCH_LIMIT),
                         offset: req.offset.unwrap_or(0),
                         ..Default::default()
@@ -352,10 +386,10 @@ impl super::AgentflareMcp {
                 )
                 .map_err(internal)?
                 .ok_or_else(not_found)?;
-                // Same path-prefix rule as search; `project: "*"` leaves it None.
-                if let Some(prefix) = project.as_deref() {
+                // Same path-prefix rule as search; `project: "*"` leaves it empty.
+                if !project_refs.is_empty() {
                     let in_scope = store
-                        .sessions_in_window(None, None, Some(prefix), Some(&page.session.id))
+                        .sessions_in_window_roots(None, None, &project_refs, Some(&page.session.id))
                         .map_err(internal)?;
                     if in_scope.is_empty() {
                         return Err(not_found());
@@ -389,6 +423,7 @@ impl super::AgentflareMcp {
                     &flare_insights::forensics::ForensicsOptions {
                         days: req.since_days.unwrap_or(7),
                         project_prefix: project,
+                        project_aliases,
                         source,
                         session_id: req.session_id.clone().filter(|s| !s.trim().is_empty()),
                     },
@@ -408,6 +443,7 @@ impl super::AgentflareMcp {
                     &flare_insights::discover::DiscoverOptions {
                         days: req.since_days.unwrap_or(30),
                         project_prefix: project,
+                        project_aliases,
                         min_sessions: req.min_sessions.unwrap_or(2).max(1),
                         min_count: req.min_count.unwrap_or(3).max(1),
                         jaccard_threshold: flare_insights::discover::DEFAULT_JACCARD_THRESHOLD,
