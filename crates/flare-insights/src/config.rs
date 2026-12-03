@@ -92,7 +92,11 @@ pub fn normalize_path_str(raw: &str) -> String {
     let owned;
     let s = if windows {
         let slashed = raw.replace('\\', "/");
-        let stripped = if slashed.len() >= 8 && slashed[..8].eq_ignore_ascii_case("//?/unc/") {
+        // `get` (not `[..8]`): byte 8 may fall inside a multi-byte char.
+        let stripped = if slashed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("//?/unc/"))
+        {
             format!("//{}", &slashed[8..])
         } else if let Some(rest) = slashed.strip_prefix("//?/") {
             rest.to_string()
@@ -551,6 +555,8 @@ mod tests {
             "//server/share/repo"
         );
         assert_eq!(normalize_path_str(r"D:\"), "d:/");
+        // Byte 8 inside a multi-byte char must not panic.
+        assert_eq!(normalize_path_str(r"D:\日本\repo"), "d:/日本/repo");
 
         assert!(path_within_str(
             r"D:\workspace\sarvo-poos",

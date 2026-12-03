@@ -627,22 +627,27 @@ fn default_project_resolves_aliases_and_normalizes_separators_across_actions() {
     let db = tmp.path().join("i.db");
     let store = flare_insights::store::InsightsStore::open(&db).unwrap();
 
-    let real_bs = repo.to_string_lossy().replace('/', "\\");
+    // `\` is a separator only on Windows; elsewhere it is a filename byte.
+    let bs = |p: &std::path::Path| {
+        let p = p.to_string_lossy();
+        if cfg!(windows) {
+            p.replace('/', "\\")
+        } else {
+            p.into_owned()
+        }
+    };
+    let real_bs = bs(&repo);
     let real_fs = repo.to_string_lossy().replace('\\', "/");
-    let alias_bs = alias.to_string_lossy().replace('/', "\\");
+    let alias_bs = bs(&alias);
     let wt_fs = repo
         .join(".worktrees")
         .join("feat")
         .to_string_lossy()
         .replace('\\', "/");
-    let sibling_bs = tmp
-        .path()
-        .join(format!(
-            "{}-old",
-            repo.file_name().unwrap().to_string_lossy()
-        ))
-        .to_string_lossy()
-        .replace('/', "\\");
+    let sibling_bs = bs(&tmp.path().join(format!(
+        "{}-old",
+        repo.file_name().unwrap().to_string_lossy()
+    )));
 
     let claude_transcript_dir = tmp
         .path()
