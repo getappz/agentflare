@@ -191,7 +191,6 @@ fn remove_worktree(
         sha: sha.into(),
         path: Some(path.to_path_buf()),
     });
-    run_in(repo, &["worktree", "prune"])?;
     if item.branch.is_none() {
         Ok("detached worktree removed".into())
     } else {

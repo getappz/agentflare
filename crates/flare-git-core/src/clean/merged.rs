@@ -182,9 +182,12 @@ pub(super) fn classify_tip(
         return Verdict::Merged(format!("merged into {default}"));
     }
     // `git cherry` marks a commit `+` when no patch-equivalent is upstream.
-    let cherry = match run_in(repo_root, &["cherry", base, sha]) {
-        Ok(cherry) => cherry,
-        Err(e) => return Verdict::Skip(format!("cannot compare HEAD to {default}: {e}")),
+    // A named branch treats an unreadable answer as "has unmerged commits" so the
+    // squash/PR checks below can still prove it merged; a detached HEAD has none.
+    let cherry = match (run_in(repo_root, &["cherry", base, sha]), branch) {
+        (Ok(cherry), _) => cherry,
+        (Err(_), Some(_)) => "+".into(),
+        (Err(e), None) => return Verdict::Skip(format!("cannot compare HEAD to {default}: {e}")),
     };
     let mut ahead = cherry.lines().filter(|l| l.starts_with('+')).count();
     if branch.is_none() {

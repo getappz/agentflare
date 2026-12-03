@@ -129,10 +129,8 @@ pub(super) fn candidates(
         }
         let canon = paths::canonical(Path::new(&entry.path));
         let label = rel_label(&canon_root, &canon);
-        if let Some(reason) = blocker(input.live, input.claimed_items, &canon, &entry) {
-            skipped.push(Skipped { label, reason });
-            continue;
-        }
+        // Not a candidate at all (branch decided elsewhere, no HEAD): leave it
+        // out of the plan silently, before paying for `git status`.
         let (sha, verdict) = match (info, &entry.branch, &entry.head) {
             (Some(info), _, _) => (info.sha, info.verdict),
             (None, None, Some(sha)) => (
@@ -141,6 +139,10 @@ pub(super) fn candidates(
             ),
             _ => continue,
         };
+        if let Some(reason) = blocker(input.live, input.claimed_items, &canon, &entry) {
+            skipped.push(Skipped { label, reason });
+            continue;
+        }
         let merged = match verdict {
             Verdict::Merged(reason) => reason,
             Verdict::Skip(reason) => {
