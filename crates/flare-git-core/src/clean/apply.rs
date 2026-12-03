@@ -149,7 +149,9 @@ fn remove_worktree(
     if let Some(reason) = worktrees::blocker(&ctx.live, ctx.claimed, path, &entry) {
         return Err(reason);
     }
-    if entry.head.as_deref() != Some(sha) {
+    // Read HEAD again after the (slow) blocker checks: the listing above may
+    // predate a commit made in the checkout since. Narrows, not closes, the race.
+    if run_in(path, &["rev-parse", "--verify", "HEAD"])? != sha {
         return Err("worktree HEAD moved since the plan; left untouched".into());
     }
     #[cfg(windows)]
