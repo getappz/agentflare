@@ -213,8 +213,9 @@ pub fn batch_pr_status_chunked(
             Ok(map) => out.extend(map),
             Err(e) => {
                 eprintln!(
-                    "github: batch PR status GraphQL query failed for {} PR(s) in {repo}: {e}",
-                    chunk.len()
+                    "github: batch PR status GraphQL query failed for {} PR(s) in {repo}: {}",
+                    chunk.len(),
+                    e.log_safe()
                 );
                 // The budget is spent (and the host backoff armed): the
                 // remaining chunks would only be refused too.
