@@ -289,19 +289,37 @@ pub(super) fn scan(input: &ScanInput, kinds: &[String]) -> (Vec<Item>, Vec<Skipp
     }
 
     let sizes = par_map(&kept, |(path, _, _)| dir_size(path));
+    let main = input
+        .repo_root
+        .and_then(crate::branch::main_worktree_root)
+        .map(|p| paths::canonical(&p));
     let items = kept
         .into_iter()
         .zip(sizes)
         .filter(|(_, size)| *size >= input.opts.min_size)
-        .map(|((path, kind, age), size)| Item {
-            id: format!("artifact:{}", label(&path)),
-            kind: Kind::Artifact,
-            label: label(&path),
-            path: Some(path),
-            branch: None,
-            sha: None,
-            size_bytes: size,
-            reason: format!("{kind} · {}", human_age(age)),
+        .map(|((path, kind, age), size)| {
+            let main_checkout = main.as_ref().is_some_and(|root| {
+                path.starts_with(root)
+                    && path
+                        .parent()
+                        .and_then(crate::branch::repo_toplevel)
+                        .is_some_and(|owner| paths::canonical(&owner) == *root)
+            });
+            let location = if main_checkout {
+                " (main checkout)"
+            } else {
+                ""
+            };
+            Item {
+                id: format!("artifact:{}", label(&path)),
+                kind: Kind::Artifact,
+                label: label(&path),
+                path: Some(path),
+                branch: None,
+                sha: None,
+                size_bytes: size,
+                reason: format!("{kind} · {}{location}", human_age(age)),
+            }
         })
         .collect();
     (items, skipped)

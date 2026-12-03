@@ -174,6 +174,14 @@ fn artifacts_are_opt_in_and_tracked_dirs_survive() {
         f.repo.join("target").exists(),
         "no --artifacts => untouched"
     );
+    let preview = clean(&f, &["--artifacts", "--dry-run", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert!(
+        v["items"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("(main checkout)")
+    );
 
     let out = clean(&f, &["--artifacts", "-y"]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -282,6 +290,24 @@ fn run_from_a_linked_worktree_spares_it_and_the_main_checkouts_branch() {
         "the worktree holding the current directory stays"
     );
     assert!(has_branch(&f.repo, "task/9-x"));
+}
+
+#[test]
+fn detached_main_and_detached_invoking_worktree_are_both_kept() {
+    let mut f = fixture();
+    let main = f.repo.clone();
+    git(&main, &["checkout", "--detach"]);
+    let wt = main.join("review");
+    git(
+        &main,
+        &["worktree", "add", "--detach", wt.to_str().unwrap()],
+    );
+    f.repo = wt.join("subdir");
+    std::fs::create_dir(&f.repo).unwrap();
+    let out = clean(&f, &["--worktrees", "-y"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(wt.join(".git").is_file());
+    assert!(main.join(".git").is_dir());
 }
 
 // Review finding 1, second half: state that belongs to the main checkout

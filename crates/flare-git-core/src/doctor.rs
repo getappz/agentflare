@@ -156,11 +156,14 @@ pub fn scan(
         let path = Path::new(&entry.path);
         let name = entry
             .branch
-            .as_deref()
-            .or(entry.detached_at.as_deref())
-            .or_else(|| path.file_name().and_then(|n| n.to_str()))
-            .unwrap_or("unknown")
-            .to_string();
+            .clone()
+            .or_else(|| entry.head.as_ref().map(|sha| format!("detached at {sha}")))
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown")
+                    .to_owned()
+            });
 
         let mut flags: Vec<HealthFlag> = Vec::new();
         let sequence_id = name
@@ -507,10 +510,7 @@ pub fn format_markdown(report: &DoctorReport) -> String {
 pub(crate) struct WorktreeEntry {
     pub(crate) path: String,
     pub(crate) branch: Option<String>,
-    /// Set instead of `branch` for a detached-HEAD worktree — kept separate
-    /// so detached lanes don't get run through branch-only checks
-    /// (`has_upstream`, duplicate-branch grouping) with a fake "branch name".
-    pub(crate) detached_at: Option<String>,
+    pub(crate) head: Option<String>,
     /// `Some(reason)` when git reports the worktree locked ("" = no reason).
     pub(crate) locked: Option<String>,
 }
@@ -534,7 +534,7 @@ pub(crate) fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
     let mut entries = Vec::new();
     let mut current_path: Option<String> = None;
     let mut current_branch: Option<String> = None;
-    let mut current_detached: Option<String> = None;
+    let mut head = None;
     let mut current_locked: Option<String> = None;
     for line in output.lines() {
         if line.trim().is_empty() {
@@ -542,7 +542,7 @@ pub(crate) fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
                 entries.push(WorktreeEntry {
                     path,
                     branch: current_branch.take(),
-                    detached_at: current_detached.take(),
+                    head: head.take(),
                     locked: current_locked.take(),
                 });
             }
@@ -551,7 +551,7 @@ pub(crate) fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
                 entries.push(WorktreeEntry {
                     path: prev_path,
                     branch: current_branch.take(),
-                    detached_at: current_detached.take(),
+                    head: head.take(),
                     locked: current_locked.take(),
                 });
             }
@@ -560,17 +560,15 @@ pub(crate) fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
             current_branch = Some(branch.to_string());
         } else if let Some(reason) = line.strip_prefix("locked") {
             current_locked = Some(reason.trim().to_string());
-        } else if let Some(rev) = line.strip_prefix("HEAD ")
-            && current_branch.is_none()
-        {
-            current_detached = Some(format!("detached at {rev}"));
+        } else if let Some(rev) = line.strip_prefix("HEAD ") {
+            head = Some(rev.to_owned());
         }
     }
     if let Some(path) = current_path.take() {
         entries.push(WorktreeEntry {
             path,
             branch: current_branch.take(),
-            detached_at: current_detached.take(),
+            head,
             locked: current_locked.take(),
         });
     }
@@ -729,13 +727,7 @@ mod tests {
             entries[0].branch.is_none(),
             "detached HEAD must not be reported as a branch"
         );
-        assert!(
-            entries[0]
-                .detached_at
-                .as_deref()
-                .unwrap_or("")
-                .contains("detached")
-        );
+        assert_eq!(entries[0].head.as_deref(), Some("abc"));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use super::merged::{BranchInfo, Verdict};
+use super::merged::{self, BranchInfo, Verdict};
 use super::{Item, Kind, ScanInput, Skipped};
 use crate::shell::run_in;
 use crate::worktree::{AGENTFLARE_LOCK_REASON, audit_orphans, dir_size};
@@ -25,50 +25,92 @@ fn rel_label(root: &Path, path: &Path) -> String {
 /// Why a merged worktree still cannot be removed, if anything. Used at scan
 /// and again at apply, so a worktree that was dirtied, entered, locked or
 /// claimed after the plan is refused the same way.
+/// The git operation paused in this worktree, if any. Unreadable state counts
+/// as one in progress, so cleanup errs on keeping the worktree.
+fn in_progress_operation(path: &Path) -> Option<&'static str> {
+    const STATE: [(&str, &str); 6] = [
+        ("BISECT_LOG", "bisect"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ];
+    let mut args = vec!["rev-parse"];
+    for (file, _) in STATE {
+        args.extend(["--git-path", file]);
+    }
+    let Ok(out) = run_in(path, &args) else {
+        return Some("unknown git operation");
+    };
+    out.lines()
+        .zip(STATE)
+        .find(|(p, _)| path.join(p).exists())
+        .map(|(_, (_, op))| op)
+}
+
 pub(super) fn blocker(
     live: &[LiveProc],
     claimed_items: &HashSet<String>,
     path: &Path,
-    canon: &Path,
-    locked: Option<&str>,
+    entry: &crate::doctor::WorktreeEntry,
 ) -> Option<String> {
     if !path.is_dir() {
         return Some("worktree directory is missing (run `git worktree prune`)".into());
     }
     // `--untracked-files` is explicit: `status.showUntrackedFiles=no` would
     // otherwise hide untracked work and let it be deleted.
-    match run_in(path, &["status", "--porcelain", "--untracked-files=normal"]) {
+    match run_in(
+        path,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    ) {
         Ok(out) if out.is_empty() => {}
-        Ok(_) => return Some("uncommitted changes".into()),
+        Ok(out) => {
+            let untracked = out.lines().filter(|line| line.starts_with("?? ")).count();
+            return Some(if untracked == 0 {
+                "uncommitted changes".into()
+            } else {
+                format!("uncommitted changes · {untracked} untracked file(s)")
+            });
+        }
         Err(e) => return Some(format!("cannot read status: {e}")),
     }
-    if let Some(p) = occupant(canon, live) {
+    // A paused bisect/rebase/merge leaves a clean, detached tree; its state
+    // lives in the worktree's git dir, which `git worktree remove` deletes.
+    if let Some(op) = in_progress_operation(path) {
+        return Some(format!("{op} in progress"));
+    }
+    if let Some(p) = occupant(path, live) {
         return Some(format!("live process: {} (pid {})", p.name, p.pid));
     }
     // The invoking shell is excluded from `live`, so check it separately.
-    if std::env::current_dir().is_ok_and(|cwd| paths::is_within(canon, &cwd)) {
+    if std::env::current_dir().is_ok_and(|cwd| paths::is_within(path, &cwd)) {
         return Some("the current directory is inside it".into());
     }
-    match locked {
-        None => None,
-        // Any lock we did not place is someone's deliberate pin.
-        Some(reason) if reason != AGENTFLARE_LOCK_REASON => Some(format!(
-            "locked: {}",
-            if reason.is_empty() {
-                "no reason given"
-            } else {
-                reason
-            }
-        )),
-        Some(_) => {
-            let dir_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            claimed_items
-                .contains(dir_name)
-                .then(|| "claimed by a live session".into())
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| claimed_items.contains(name))
+    {
+        return Some("claimed by a live session".into());
+    }
+    match entry.locked.as_deref() {
+        Some(reason) if entry.branch.is_none() || reason != AGENTFLARE_LOCK_REASON => {
+            Some(format!(
+                "locked: {}",
+                if reason.is_empty() {
+                    "no reason given"
+                } else {
+                    reason
+                }
+            ))
         }
+        _ => None,
     }
 }
 
@@ -78,10 +120,12 @@ pub(super) fn blocker(
 pub(super) fn candidates(
     input: &ScanInput,
     repo_root: &Path,
+    default: &str,
     branches: Vec<BranchInfo>,
 ) -> (Vec<Item>, Vec<Skipped>) {
     let (mut items, mut skipped) = (Vec::new(), Vec::new());
     let canon_root = paths::canonical(repo_root);
+    let base = merged::base_ref(repo_root, default);
     let mut by_name: HashMap<String, BranchInfo> =
         branches.into_iter().map(|b| (b.name.clone(), b)).collect();
 
@@ -106,44 +150,43 @@ pub(super) fn candidates(
             }
             continue;
         }
-        let path = Path::new(&entry.path);
-        let label = rel_label(&canon_root, path);
-        let Some(branch) = entry.branch else {
-            skipped.push(Skipped {
-                label,
-                reason: "detached HEAD".into(),
-            });
-            continue;
-        };
         // A checked-out branch is decided here, never as a loose branch:
         // git cannot delete it while its worktree exists.
-        let Some(info) = by_name.remove(&branch) else {
-            continue;
-        };
+        let info = entry.branch.as_ref().and_then(|b| by_name.remove(b));
         if !input.opts.worktrees {
             continue;
         }
-        let canon = paths::canonical(path);
-        let merged = match info.verdict {
+        let canon = paths::canonical(Path::new(&entry.path));
+        let label = rel_label(&canon_root, &canon);
+        // Not a candidate at all (branch decided elsewhere, no HEAD): leave it
+        // out of the plan silently, before paying for `git status`.
+        let (sha, verdict) = match (info, &entry.branch, &entry.head) {
+            (Some(info), _, _) => (info.sha, info.verdict),
+            (None, None, Some(sha)) => (
+                sha.clone(),
+                merged::classify_tip(input, repo_root, default, &base, None, sha),
+            ),
+            _ => continue,
+        };
+        if let Some(reason) = blocker(input.live, input.claimed_items, &canon, &entry) {
+            skipped.push(Skipped { label, reason });
+            continue;
+        }
+        let merged = match verdict {
             Verdict::Merged(reason) => reason,
             Verdict::Skip(reason) => {
                 skipped.push(Skipped { label, reason });
                 continue;
             }
         };
-        let locked = entry.locked.as_deref();
-        if let Some(reason) = blocker(input.live, input.claimed_items, path, &canon, locked) {
-            skipped.push(Skipped { label, reason });
-            continue;
-        }
         items.push(Item {
             id: format!("worktree:{label}"),
             kind: Kind::Worktree,
             label,
             size_bytes: dir_size(&canon),
             path: Some(canon),
-            branch: Some(branch),
-            sha: Some(info.sha),
+            branch: entry.branch,
+            sha: Some(sha),
             reason: format!("clean · {merged}"),
         });
     }
@@ -235,7 +278,7 @@ mod tests {
             live,
         };
         let branches = classify_local(&input, &repo.path, "master");
-        candidates(&input, &repo.path, branches)
+        candidates(&input, &repo.path, "master", branches)
     }
 
     fn reason_for<'a>(skipped: &'a [Skipped], needle: &str) -> &'a str {
@@ -269,7 +312,69 @@ mod tests {
         std::fs::write(wt.join("scratch.txt"), "wip").unwrap();
         let (items, skipped) = plan(&repo, &HashSet::new(), &[]);
         assert!(items.iter().all(|i| i.kind != Kind::Worktree));
-        assert_eq!(reason_for(&skipped, "task/7"), "uncommitted changes");
+        assert_eq!(
+            reason_for(&skipped, "task/7"),
+            "uncommitted changes · 1 untracked file(s)"
+        );
+    }
+
+    #[test]
+    fn paused_bisect_in_a_detached_worktree_blocks_removal() {
+        let repo = init_repo_with_branch("master");
+        let wt = repo.path.join("bisecting");
+        run_in(
+            &repo.path,
+            &["worktree", "add", "--detach", wt.to_str().unwrap()],
+        )
+        .unwrap();
+        run_in(&wt, &["bisect", "start"]).unwrap();
+        let (items, skipped) = plan(&repo, &HashSet::new(), &[]);
+        assert!(items.iter().all(|i| i.kind != Kind::Worktree), "{items:?}");
+        assert_eq!(reason_for(&skipped, "bisecting"), "bisect in progress");
+    }
+
+    #[test]
+    fn detached_blockers_cover_index_untracked_locks_and_claims() {
+        let repo = init_repo_with_branch("master");
+        let add = |name: &str| {
+            let path = repo.path.join(name);
+            run_in(
+                &repo.path,
+                &["worktree", "add", "--detach", path.to_str().unwrap()],
+            )
+            .unwrap();
+            path
+        };
+        let staged = add("staged");
+        std::fs::write(staged.join("feature"), "wip").unwrap();
+        run_in(&staged, &["add", "feature"]).unwrap();
+        let untracked = add("untracked");
+        std::fs::create_dir(untracked.join("notes")).unwrap();
+        for file in ["one", "two"] {
+            std::fs::write(untracked.join("notes").join(file), "wip").unwrap();
+        }
+        let locked = add("locked");
+        run_in(
+            &repo.path,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                OUR_LOCK,
+                locked.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        add("42");
+        let (items, skipped) = plan(&repo, &HashSet::from(["42".into()]), &[]);
+        assert!(items.is_empty(), "{items:?}");
+        assert_eq!(reason_for(&skipped, "staged"), "uncommitted changes");
+        assert_eq!(
+            reason_for(&skipped, "untracked"),
+            "uncommitted changes · 2 untracked file(s)"
+        );
+        assert!(reason_for(&skipped, "locked").contains("locked"));
+        assert_eq!(reason_for(&skipped, "42"), "claimed by a live session");
     }
 
     #[test]
@@ -368,7 +473,7 @@ mod tests {
             live: &[],
         };
         let branches = classify_local(&input, &wt, "master");
-        let (items, _) = candidates(&input, &wt, branches);
+        let (items, _) = candidates(&input, &wt, "master", branches);
         assert!(
             !items
                 .iter()
@@ -387,6 +492,9 @@ mod tests {
         std::fs::write(wt.join("notes.txt"), "unsaved work").unwrap();
         let (items, skipped) = plan(&repo, &HashSet::new(), &[]);
         assert!(items.iter().all(|i| i.kind != Kind::Worktree), "{items:?}");
-        assert_eq!(reason_for(&skipped, "task/7"), "uncommitted changes");
+        assert_eq!(
+            reason_for(&skipped, "task/7"),
+            "uncommitted changes · 1 untracked file(s)"
+        );
     }
 }
