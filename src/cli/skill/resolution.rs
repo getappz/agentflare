@@ -24,6 +24,55 @@ pub(crate) fn github_source(input: &str) -> Option<ParsedSource> {
     (parsed.source_type == SourceType::Github).then_some(parsed)
 }
 
+/// `skill::git::clone_repo`, but spawned without a console (a console-less
+/// MCP server's git otherwise hung at startup) and with the whole process
+/// tree killed on timeout instead of left running.
+async fn clone_repo(url: &str, git_ref: Option<&str>) -> Result<tempfile::TempDir, SkillError> {
+    let dir = tempfile::TempDir::new().map_err(|e| SkillError::io(std::env::temp_dir(), e))?;
+    let (url_owned, git_ref, dest) = (
+        url.to_owned(),
+        git_ref.map(str::to_owned),
+        dir.path().to_string_lossy().into_owned(),
+    );
+    let output = tokio::task::spawn_blocking(move || {
+        let mut args = vec!["clone", "--depth", "1", "--single-branch"];
+        if let Some(r) = git_ref.as_deref() {
+            args.extend(["--branch", r]);
+        }
+        args.extend([url_owned.as_str(), dest.as_str()]);
+        flare_git_core::worktree::run_output_timeout_env(
+            "git",
+            &args,
+            &std::env::temp_dir(),
+            60,
+            &[
+                ("GIT_TERMINAL_PROMPT", "0".as_ref()),
+                ("GCM_INTERACTIVE", "never".as_ref()),
+                ("GIT_LFS_SKIP_SMUDGE", "1".as_ref()),
+            ],
+        )
+    })
+    .await
+    .map_err(|e| SkillError::InvalidSource(e.to_string()))?;
+    let fail = |message: String| SkillError::GitClone {
+        url: url.to_owned(),
+        message,
+    };
+    let output = output.map_err(fail)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let auth = ["Authentication failed", "could not read Username", "Repository not found"]
+            .iter()
+            .any(|s| stderr.contains(s));
+        return Err(fail(if auth {
+            format!("authentication failed or repository not found; for private repos check `gh auth status`: {stderr}")
+        } else {
+            stderr
+        }));
+    }
+    Ok(dir)
+}
+
 /// Discover the skills in `source`. Returns the checkout guard (remote
 /// sources), the canonical source root, and the skills found under it.
 pub(super) async fn entries(
@@ -216,10 +265,12 @@ pub(crate) async fn ensure_installed(
         }
         return Err(miss);
     };
+    let wildcard = source.skill_filter.as_deref() == Some("*");
+    let filter = source.skill_filter.as_deref().filter(|_| !wildcard);
     // Only an explicit `@NAME` is known before cloning. A directory or repo
     // name can differ from the frontmatter name, so it must not pick a
     // registry skill on its own.
-    if let Some(name) = source.skill_filter.as_deref() {
+    if let Some(name) = filter {
         if !is_plain_skill_name(name) {
             return Err(SkillError::InvalidSource(
                 "invalid GitHub skill name".into(),
@@ -229,36 +280,41 @@ pub(crate) async fn ensure_installed(
             return Ok(hit);
         }
     }
-    let hint = source
-        .skill_filter
-        .as_deref()
+    let hint = filter
         .or_else(|| source.subpath.as_deref()?.rsplit('/').next())
         .or_else(|| source.url.trim_end_matches(".git").rsplit('/').next())
         .unwrap_or("");
 
-    let (_checkout, root, skills) = entries(&source).await?;
-    let selected = match skills.iter().find(|s| s.name == hint) {
-        Some(skill) => skill,
-        None if source.skill_filter.is_none() && skills.len() == 1 => &skills[0],
-        None if skills.len() > 1 => {
-            let names = skills
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(SkillError::InvalidSource(format!(
-                "select a skill with github:OWNER/REPO@NAME; available: {names}"
-            )));
+    let (_checkout, root, mut skills) = entries(&source).await?;
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    // Matched like skills.sh `--skill`: case-insensitive, name or display name.
+    // A `<name>-skills` repo's entry skill is usually `<name>`.
+    let find = |n: &str| skill::skills::filter_skills(&skills, &[n.to_owned()]).pop();
+    let primary = find(hint).or_else(|| hint.strip_suffix("-skills").and_then(find));
+    // Like skills.sh `add -y`: `@*`, or a source holding several skills with
+    // no `@NAME`, installs all of them; the primary one is returned to load.
+    if wildcard || (filter.is_none() && skills.len() > 1) {
+        for skill in &skills {
+            stage(skill, &root)?;
         }
+        let name = primary
+            .or_else(|| skills.first().cloned())
+            .ok_or_else(|| SkillError::SkillNotFound(hint.into()))?
+            .name;
+        return Ok((name, Some(source.url)));
+    }
+    let selected = match primary {
+        Some(skill) => skill,
+        None if filter.is_none() && skills.len() == 1 => skills.remove(0),
         None => return Err(SkillError::SkillNotFound(hint.into())),
     };
-    if source.skill_filter.as_deref() != Some(selected.name.as_str())
+    if filter != Some(selected.name.as_str())
         && let Some(hit) = registry_or_fallback(&selected.name).await
     {
         return Ok(hit);
     }
-    stage(selected, &root)?;
-    Ok((selected.name.clone(), Some(source.url)))
+    stage(&selected, &root)?;
+    Ok((selected.name, Some(source.url)))
 }
 
 async fn registry_or_fallback(name: &str) -> Option<(String, Option<String>)> {
