@@ -14,14 +14,22 @@ use axum::{
     routing::post,
 };
 
+const MAX_CONTROL_BODY_BYTES: usize = 64 * 1024;
+
 #[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ControlBody {
     reason: Option<String>,
     agent: Option<String>,
 }
 
-/// An empty body is fine; a malformed one is a caller error.
+/// An empty body is fine; an oversized, malformed, or unknown-field one is a caller error.
 fn parse_body(body: &Bytes) -> Result<ControlBody, String> {
+    if body.len() > MAX_CONTROL_BODY_BYTES {
+        return Err(format!(
+            "request body exceeds {MAX_CONTROL_BODY_BYTES} byte limit"
+        ));
+    }
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(ControlBody::default());
     }
@@ -89,5 +97,8 @@ mod tests {
             .unwrap();
         assert_eq!(body.agent.as_deref(), Some("codex"));
         assert!(parse_body(&Bytes::from_static(b"{nope")).is_err());
+        assert!(parse_body(&Bytes::from_static(br#"{"unexpected":1}"#)).is_err());
+        let oversized = Bytes::from(vec![b' '; MAX_CONTROL_BODY_BYTES + 1]);
+        assert!(parse_body(&oversized).is_err());
     }
 }

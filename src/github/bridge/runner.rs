@@ -236,7 +236,10 @@ fn run_forever(config: BridgeConfig) {
                 }
                 Err(e) => {
                     if !logged_no_client {
-                        eprintln!("github bridge: waiting for usable credential ({e})...");
+                        eprintln!(
+                            "github bridge: waiting for usable credential ({})...",
+                            e.log_safe()
+                        );
                         logged_no_client = true;
                     }
                 }
