@@ -28,6 +28,7 @@ pub struct SearchHit {
 pub struct SearchFilters {
     pub source: Option<String>,
     pub project_prefix: Option<String>,
+    pub project_aliases: Vec<String>,
     pub since: Option<DateTime<Utc>>,
     pub limit: usize,
     pub offset: usize,
@@ -62,12 +63,19 @@ fn bound_snippet(s: String) -> String {
     }
 }
 
+fn collect_roots<'a>(primary: Option<&'a str>, aliases: &'a [String]) -> Vec<&'a str> {
+    primary
+        .into_iter()
+        .chain(aliases.iter().map(String::as_str))
+        .collect()
+}
+
 /// Append source / project-prefix / since predicates for a `sessions` alias `s`.
 fn push_session_filters(
     sql: &mut String,
     binds: &mut Vec<Value>,
     source: Option<&str>,
-    project_prefix: Option<&str>,
+    project_roots: &[&str],
     since: Option<DateTime<Utc>>,
 ) {
     if let Some(src) = source {
@@ -77,37 +85,37 @@ fn push_session_filters(
         binds.extend(cols.into_iter().map(Value::Text));
     }
 
-    if let Some(prefix) = project_prefix {
-        // Normalize Windows spellings only; Unix paths remain case-sensitive.
-        let bytes = prefix.as_bytes();
-        let windows = (bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && matches!(bytes[2], b'/' | b'\\'))
-            || prefix.starts_with(r"\\")
-            || prefix.starts_with("//");
-        let base = prefix.trim_end_matches(['/', '\\']);
-        let base = if windows {
-            base.replace('\\', "/").to_ascii_lowercase()
-        } else {
-            base.to_string()
-        };
-        let n = base.chars().count() as i64 + 1;
+    if !project_roots.is_empty() {
         let mut clause = String::from(" AND (");
-        for (i, col) in ["s.cwd", "s.project_path"].iter().enumerate() {
-            if i > 0 {
-                clause.push_str(" OR ");
+        let mut wrote_branch = false;
+        for prefix in project_roots {
+            let base = crate::config::normalize_path_str(prefix);
+            if base.is_empty() {
+                continue;
             }
-            let col = if windows {
-                format!("lower(replace({col}, '\\', '/'))")
-            } else {
-                col.to_string()
-            };
-            clause.push_str(&format!("{col} = ? OR (substr({col}, 1, ?) IN (?, ?))"));
-            binds.push(Value::Text(base.to_string()));
-            binds.push(Value::Integer(n));
-            binds.push(Value::Text(format!("{base}/")));
-            binds.push(Value::Text(format!("{base}\\")));
+            for col in ["s.cwd", "s.project_path"] {
+                if wrote_branch {
+                    clause.push_str(" OR ");
+                }
+                wrote_branch = true;
+                let norm = format!("insights_norm_path({col})");
+                if base == "/" || base.ends_with('/') {
+                    let len = base.chars().count() as i64;
+                    clause.push_str(&format!("substr({norm}, 1, ?) = ?"));
+                    binds.push(Value::Integer(len));
+                    binds.push(Value::Text(base.clone()));
+                } else {
+                    let child_prefix = format!("{base}/");
+                    let n = child_prefix.chars().count() as i64;
+                    clause.push_str(&format!("({norm} = ? OR substr({norm}, 1, ?) = ?)"));
+                    binds.push(Value::Text(base.clone()));
+                    binds.push(Value::Integer(n));
+                    binds.push(Value::Text(child_prefix));
+                }
+            }
+        }
+        if !wrote_branch {
+            clause.push_str("1 = 0");
         }
         clause.push(')');
         sql.push_str(&clause);
@@ -124,11 +132,11 @@ fn sessions_select(
     select: &str,
     since: Option<DateTime<Utc>>,
     source: Option<&str>,
-    project_prefix: Option<&str>,
+    project_roots: &[&str],
 ) -> (String, Vec<Value>) {
     let mut sql = format!("{select} WHERE 1=1");
     let mut binds: Vec<Value> = Vec::new();
-    push_session_filters(&mut sql, &mut binds, source, project_prefix, since);
+    push_session_filters(&mut sql, &mut binds, source, project_roots, since);
     (sql, binds)
 }
 
@@ -138,6 +146,7 @@ pub struct StatsWindow {
     pub since: Option<DateTime<Utc>>,
     pub source: Option<String>,
     pub project_prefix: Option<String>,
+    pub project_aliases: Vec<String>,
 }
 
 impl InsightsStore {
@@ -152,8 +161,20 @@ impl InsightsStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<Session>, StoreError> {
+        let roots = collect_roots(project_prefix, &[]);
+        self.list_sessions_filtered_roots(source, &roots, limit, offset)
+    }
+
+    /// List sessions scoped to any of `project_roots` (empty slice = unfiltered).
+    pub fn list_sessions_filtered_roots(
+        &self,
+        source: Option<&str>,
+        project_roots: &[&str],
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Session>, StoreError> {
         let (mut sql, mut binds) =
-            sessions_select("SELECT s.* FROM sessions s", None, source, project_prefix);
+            sessions_select("SELECT s.* FROM sessions s", None, source, project_roots);
         sql.push_str(" ORDER BY s.updated_at DESC, s.id LIMIT ? OFFSET ?");
         binds.push(Value::Integer(limit as i64));
         binds.push(Value::Integer(offset as i64));
@@ -281,13 +302,8 @@ impl InsightsStore {
             binds.push(Value::Text(q.to_string()));
         }
         sql.push_str(") , ranked AS (SELECT h.*, ROW_NUMBER() OVER (PARTITION BY sid ORDER BY hit_rank, turn_seq, snip) AS rn FROM all_hits h) SELECT s.*, h.turn_seq, h.hit_rank AS rank, h.snip AS snippet FROM ranked h JOIN sessions s ON s.id = h.sid WHERE h.rn = 1");
-        push_session_filters(
-            &mut sql,
-            &mut binds,
-            f.source.as_deref(),
-            f.project_prefix.as_deref(),
-            f.since,
-        );
+        let roots = collect_roots(f.project_prefix.as_deref(), &f.project_aliases);
+        push_session_filters(&mut sql, &mut binds, f.source.as_deref(), &roots, f.since);
         sql.push_str(" ORDER BY h.hit_rank, s.updated_at DESC, s.id LIMIT ?, ?");
         binds.push(Value::Integer(f.offset as i64));
         binds.push(Value::Integer(f.limit as i64));
@@ -320,8 +336,20 @@ impl InsightsStore {
         project_prefix: Option<&str>,
         session_id: Option<&str>,
     ) -> Result<Vec<Session>, StoreError> {
+        let roots = collect_roots(project_prefix, &[]);
+        self.sessions_in_window_roots(since, source, &roots, session_id)
+    }
+
+    /// [`Self::sessions_in_window`] scoped to any of `project_roots` (empty slice = unfiltered).
+    pub fn sessions_in_window_roots(
+        &self,
+        since: Option<DateTime<Utc>>,
+        source: Option<&str>,
+        project_roots: &[&str],
+        session_id: Option<&str>,
+    ) -> Result<Vec<Session>, StoreError> {
         let (mut sql, mut binds) =
-            sessions_select("SELECT s.* FROM sessions s", since, source, project_prefix);
+            sessions_select("SELECT s.* FROM sessions s", since, source, project_roots);
         if let Some(id) = session_id {
             sql.push_str(" AND s.id = ?");
             binds.push(Value::Text(id.to_string()));
@@ -337,11 +365,12 @@ impl InsightsStore {
 
     /// Aggregate stats over a window with SQL GROUP BY (no row-count cap).
     pub fn stats_window(&self, w: &StatsWindow) -> Result<Analytics, StoreError> {
+        let roots = collect_roots(w.project_prefix.as_deref(), &w.project_aliases);
         let (filter, binds) = sessions_select(
             "SELECT s.id FROM sessions s",
             w.since,
             w.source.as_deref(),
-            w.project_prefix.as_deref(),
+            &roots,
         );
         let ids = format!("session_id IN ({filter})");
         let conn = &self.conn;
@@ -722,6 +751,7 @@ mod tests {
                 since: Some(start),
                 source: Some("codex".into()),
                 project_prefix: None,
+                ..Default::default()
             })
             .unwrap()
             .coverage;
@@ -846,5 +876,109 @@ mod tests {
         let b = store.stats_window(&StatsWindow::default()).unwrap();
         assert_eq!(b.total_sessions, 10);
         assert_eq!(b.by_source.values().sum::<usize>(), 10);
+    }
+
+    #[test]
+    fn windows_path_normalization_handles_slashes_case_trailing_verbatim_and_boundaries() {
+        let store = InsightsStore::open_in_memory().unwrap();
+        let mut bs = sample_session(
+            "bs",
+            SessionSource::ClaudeCode,
+            Some(r"D:\workspace\sarvo-poos"),
+        );
+        // Claude Code stores the transcript folder in project_path, not the repo.
+        bs.project_path = Some(r"C:\Users\shiva\.claude\projects\D--workspace-sarvo-poos".into());
+        let fs = sample_session(
+            "fs",
+            SessionSource::OpenCode,
+            Some("D:/workspace/sarvo-poos"),
+        );
+        let wt = sample_session(
+            "wt",
+            SessionSource::Codex,
+            Some(r"d:\Workspace\Sarvo-Poos\.worktrees\feat"),
+        );
+        let verb = sample_session(
+            "verb",
+            SessionSource::ClaudeCode,
+            Some(r"\\?\D:\workspace\sarvo-poos\sub\"),
+        );
+        let trailing_db = sample_session(
+            "trailing-db",
+            SessionSource::Codex,
+            Some(r"D:\workspace\sarvo-poos\"),
+        );
+        let sib = sample_session(
+            "sib",
+            SessionSource::ClaudeCode,
+            Some(r"D:\workspace\sarvo-poos-old"),
+        );
+        for s in [&bs, &fs, &wt, &verb, &trailing_db, &sib] {
+            store.upsert_session(s).unwrap();
+            store
+                .upsert_turn(&Turn {
+                    id: format!("{}-t1", s.id),
+                    session_id: s.id.clone(),
+                    seq: 1,
+                    user_text: Some("needleword query token".into()),
+                    assistant_text: None,
+                    started_at: None,
+                    ended_at: None,
+                    tokens: None,
+                    cost_usd: None,
+                })
+                .unwrap();
+        }
+
+        let mut expected = vec!["bs", "fs", "trailing-db", "verb", "wt"];
+        expected.sort();
+
+        for prefix in [
+            "D:/workspace/sarvo-poos",
+            r"D:\workspace\sarvo-poos",
+            "d:/workspace/sarvo-poos/",
+            r"\\?\D:\workspace\sarvo-poos\",
+            r"\\?\d:/Workspace/Sarvo-Poos",
+        ] {
+            let listed = store
+                .list_sessions_filtered(None, Some(prefix), 20, 0)
+                .unwrap();
+            let mut ids: Vec<_> = listed.iter().map(|s| s.id.as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, expected, "list_sessions_filtered for {prefix}");
+
+            let window = store
+                .sessions_in_window(None, None, Some(prefix), None)
+                .unwrap();
+            let mut w_ids: Vec<_> = window.iter().map(|s| s.id.as_str()).collect();
+            w_ids.sort();
+            assert_eq!(w_ids, expected, "sessions_in_window for {prefix}");
+
+            let hits = store
+                .search_hits(
+                    "needleword",
+                    &SearchFilters {
+                        project_prefix: Some(prefix.into()),
+                        limit: 20,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut h_ids: Vec<_> = hits.iter().map(|h| h.session.id.as_str()).collect();
+            h_ids.sort();
+            assert_eq!(h_ids, expected, "search_hits for {prefix}");
+
+            let stats = store
+                .stats_window(&StatsWindow {
+                    project_prefix: Some(prefix.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                stats.total_sessions,
+                expected.len(),
+                "stats_window for {prefix}"
+            );
+        }
     }
 }

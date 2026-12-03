@@ -81,6 +81,7 @@ fn opts(jaccard: f64) -> DiscoverOptions {
         min_sessions: 2,
         min_count: 3,
         jaccard_threshold: jaccard,
+        ..Default::default()
     }
 }
 

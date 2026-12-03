@@ -82,7 +82,7 @@ pub(super) fn document(
     store: &InsightsStore,
     req: &InsightsRequest,
     source: Option<&str>,
-    project: Option<&str>,
+    project_roots: &[&str],
 ) -> Result<Value, ErrorData> {
     if req.action.trim() == "handoff" {
         let id = req
@@ -91,7 +91,7 @@ pub(super) fn document(
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| invalid("session_id is required for handoff"))?;
         let session = store
-            .sessions_in_window(None, source, project, Some(id))
+            .sessions_in_window_roots(None, source, project_roots, Some(id))
             .map_err(internal)?
             .into_iter()
             .next()
@@ -132,14 +132,14 @@ pub(super) fn document(
     let limit = req.limit.unwrap_or(20).clamp(1, 100);
     let offset = req.offset.unwrap_or(0);
     let mut sessions = store
-        .list_sessions_filtered(source, project, limit + 1, offset)
+        .list_sessions_filtered_roots(source, project_roots, limit + 1, offset)
         .map_err(internal)?;
     let has_more = sessions.len() > limit;
     sessions.truncate(limit);
     if let Some(id) = &req.session_id {
         // Explicit session selection must not depend on where it falls in list pagination.
         sessions = store
-            .sessions_in_window(None, source, project, Some(id))
+            .sessions_in_window_roots(None, source, project_roots, Some(id))
             .map_err(internal)?;
         if sessions.is_empty() {
             return Err(invalid("session not found in the selected scope"));

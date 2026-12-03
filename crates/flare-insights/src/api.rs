@@ -147,6 +147,7 @@ fn forensics_response(store: &InsightsStore, query: Option<&str>) -> (u16, serde
         project_prefix: params.get("project").cloned(),
         source: params.get("source").cloned(),
         session_id: params.get("session").cloned(),
+        ..Default::default()
     };
     match crate::forensics::compute(store, &opts, chrono::Utc::now()) {
         Ok(r) => (200, serde_json::to_value(&r).unwrap()),
@@ -171,6 +172,7 @@ fn discover_response(store: &InsightsStore, query: Option<&str>) -> (u16, serde_
             .and_then(|v| v.parse().ok())
             .unwrap_or(3),
         jaccard_threshold: crate::discover::DEFAULT_JACCARD_THRESHOLD,
+        ..Default::default()
     };
     match crate::discover::mine(store, &opts, chrono::Utc::now()) {
         Ok(r) => (200, serde_json::to_value(&r).unwrap()),
@@ -251,6 +253,7 @@ fn route_request(
                 offset,
                 include_files: true,
                 include_tools: true,
+                ..Default::default()
             };
             let res = crate::search::search(&store, &opts).unwrap_or_default();
             (200, serde_json::to_value(&res).unwrap())
