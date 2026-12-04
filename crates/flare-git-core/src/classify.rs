@@ -254,6 +254,13 @@ const READ_ONLY_SUBCOMMANDS: &[&str] = &[
     "version",
 ];
 
+/// Whether `classify` passes `subcommand` through whatever its args, repo
+/// or policy: lets the shim skip resolving a repo for it at all.
+#[must_use]
+pub fn is_read_only_subcommand(subcommand: &str) -> bool {
+    READ_ONLY_SUBCOMMANDS.contains(&subcommand)
+}
+
 /// Ordinary mutating workflow commands, allowed by default — none of these
 /// are individually dangerous the way `reset --hard`/`clean -f`/protected-
 /// branch checkout/trust-root push are.
@@ -865,7 +872,7 @@ pub fn classify_with_home(
     // and the untracked-repo gate below only ever relaxes a deny -- so skip
     // the policy load and the default-branch `git symbolic-ref` spawn the
     // shim would otherwise pay on every agent read (`status`, `log`, ...).
-    if READ_ONLY_SUBCOMMANDS.contains(&subcommand) {
+    if is_read_only_subcommand(subcommand) {
         return Event {
             subcommand: subcommand.to_string(),
             args: args.to_vec(),
