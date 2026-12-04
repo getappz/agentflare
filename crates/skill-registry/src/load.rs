@@ -158,6 +158,10 @@ pub struct Registry {
     detected_agents: Vec<String>,
     last_refresh: std::time::Instant,
     refreshed_once: bool,
+    /// Its mtime is the last rescan by any process: a hook builds a fresh
+    /// `Registry` per invocation, so an in-memory debounce alone meant a
+    /// full rescan + rebuild (~0.7 s) on every prompt.
+    refresh_marker: PathBuf,
 }
 
 pub const REFRESH_DEBOUNCE_SECS: u64 = 60;
@@ -165,11 +169,19 @@ pub const REFRESH_DEBOUNCE_SECS: u64 = 60;
 impl Registry {
     pub fn open_default(db_path: &Path) -> Result<Self, LoadError> {
         let conn = crate::db::open_db(db_path).map_err(|e| LoadError::Db(e.to_string()))?;
+        let refresh_marker = db_path.with_extension("refreshed");
+        // Seed the debounce from another process's recent rescan.
+        let age = std::fs::metadata(&refresh_marker)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        let last_refresh = age.and_then(|a| std::time::Instant::now().checked_sub(a));
         Ok(Registry {
             conn,
             detected_agents: Vec::new(),
-            last_refresh: std::time::Instant::now(),
-            refreshed_once: false,
+            last_refresh: last_refresh.unwrap_or_else(std::time::Instant::now),
+            refreshed_once: last_refresh.is_some(),
+            refresh_marker,
         })
     }
 
@@ -211,6 +223,7 @@ impl Registry {
             .map_err(|e| LoadError::Db(e.to_string()))?;
         self.last_refresh = std::time::Instant::now();
         self.refreshed_once = true;
+        let _ = std::fs::write(&self.refresh_marker, b"");
         Ok(())
     }
 
@@ -425,5 +438,24 @@ mod tests {
         rebuild(&mut conn, &entries[1..]).unwrap();
         rebuild(&mut conn, &entries).unwrap();
         assert_eq!(counters(&conn, "live", "claude-plugin:cv"), (0, 1.0));
+    }
+
+    #[test]
+    fn a_recent_rescan_by_another_process_skips_the_rescan() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("skills.db");
+        // What a rescan in another process leaves behind.
+        std::fs::write(db.with_extension("refreshed"), b"").unwrap();
+        let mut reg = Registry::open_default(&db).unwrap();
+        let mut rescanned = false;
+        reg.ensure_fresh(|| {
+            rescanned = true;
+            Vec::new()
+        })
+        .unwrap();
+        assert!(
+            !rescanned,
+            "a marker younger than the debounce must be honored"
+        );
     }
 }
