@@ -43,9 +43,19 @@ pub fn log_path() -> PathBuf {
 }
 
 pub fn cursor_path() -> PathBuf {
-    crate::state::state_dir()
-        .join("vents")
-        .join(format!("{}.cursor", repo_slug()))
+    cursor_path_for(&log_path())
+}
+
+/// The cursor beside a `log_path()` result. Lets a caller holding the log
+/// path skip `repo_slug()`'s `git` spawn (slugs have no `.`, so swapping
+/// the extension is exact).
+pub fn cursor_path_for(log: &std::path::Path) -> PathBuf {
+    log.with_extension("cursor")
+}
+
+/// Marker whose mtime records the last escalation sweep for this repo.
+pub fn swept_path_for(log: &std::path::Path) -> PathBuf {
+    log.with_extension("swept")
 }
 
 /// Global, cross-repo log for agentflare-core vents (git shim / af-guard /

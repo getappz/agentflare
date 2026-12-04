@@ -663,6 +663,9 @@ pub fn open_fast() -> Option<Connection> {
     }
     let conn = Connection::open(&path).ok()?;
     conn.busy_timeout(std::time::Duration::from_secs(2)).ok()?;
+    // Per-connection, so it must be set here too, as `db::tune` does: under
+    // WAL it skips the fsync on every hook write's commit.
+    conn.pragma_update(None, "synchronous", "NORMAL").ok()?;
     Some(conn)
 }
 

@@ -151,7 +151,16 @@ pub(crate) fn sync(
     let cwd = session.cwd.as_deref();
     let take = takes_mail_on(agent, surface);
     sync_with_take(&conn, &key, cwd, register, policy, now(), take)
-        .or_else(|_| {
+        .or_else(|e| {
+            // A lock timeout already waited out `open_fast`'s busy_timeout:
+            // reopening would wait again (5 s + migrations) and stack hook
+            // latency past the host's timeout.
+            if matches!(
+                e.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ) {
+                return Err(e);
+            }
             // A table not created yet on a db an older binary made.
             let conn = crate::db::open()?;
             sync_with_take(&conn, &key, cwd, register, policy, now(), take)
