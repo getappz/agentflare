@@ -861,6 +861,17 @@ pub fn classify_with_home(
     args: &[String],
     home: Option<&Path>,
 ) -> Event {
+    // `classify_pure` passes these through before consulting anything else,
+    // and the untracked-repo gate below only ever relaxes a deny -- so skip
+    // the policy load and the default-branch `git symbolic-ref` spawn the
+    // shim would otherwise pay on every agent read (`status`, `log`, ...).
+    if READ_ONLY_SUBCOMMANDS.contains(&subcommand) {
+        return Event {
+            subcommand: subcommand.to_string(),
+            args: args.to_vec(),
+            disposition: Disposition::Passthrough,
+        };
+    }
     let policy = crate::policy_config::resolve(repo_root, home).unwrap_or_else(|e| {
         eprintln!(
             "WARNING: agentflare git-shim config at {} is invalid ({}) -- \

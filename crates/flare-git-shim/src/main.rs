@@ -255,20 +255,20 @@ fn deny_canonical_detach_reason(
     if !agentflare_shim::in_scoped_project(repo_root, dirs::home_dir().as_deref()) {
         return None;
     }
+    // Which deny applies is decided before the worktree check: that check
+    // spawns two `git rev-parse` processes, and most subcommands can neither
+    // create a branch nor detach HEAD, so they never need it.
+    let reason = if classify::is_branch_create(subcommand, args) {
+        "this would create a new branch in the canonical checkout (not an isolated worktree) while agent-invoked -- feature work belongs in a worktree. Call `item(action=\"claim\", id=<item>)` to provision one."
+    } else if classify::would_detach_head(repo_root, subcommand, args) {
+        "this would detach HEAD in the canonical checkout (not an isolated worktree) while agent-invoked -- work in an isolated worktree instead."
+    } else {
+        return None;
+    };
     if branch::is_linked_worktree(repo_root) {
         return None; // agent worktrees are exactly where this is expected
     }
-    if classify::is_branch_create(subcommand, args) {
-        return Some(
-            "this would create a new branch in the canonical checkout (not an isolated worktree) while agent-invoked -- feature work belongs in a worktree. Call `item(action=\"claim\", id=<item>)` to provision one.".to_string()
-        );
-    }
-    if !classify::would_detach_head(repo_root, subcommand, args) {
-        return None;
-    }
-    Some(
-        "this would detach HEAD in the canonical checkout (not an isolated worktree) while agent-invoked -- work in an isolated worktree instead.".to_string()
-    )
+    Some(reason.to_string())
 }
 
 #[derive(serde::Deserialize)]
