@@ -214,14 +214,16 @@ impl InsightsStore {
         loop {
             let vector = row.get_ref(1)?.as_blob()?;
             let best = vector
-                .chunks_exact(EMBEDDING_DIM * 4)
+                .as_chunks::<{ EMBEDDING_DIM * 4 }>()
+                .0
+                .iter()
                 .map(|passage| {
                     passage
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .zip(&query)
-                        .map(|(bytes, q)| {
-                            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) * q
-                        })
+                        .map(|(bytes, q)| f32::from_le_bytes(*bytes) * q)
                         .sum::<f32>()
                 })
                 .max_by(f32::total_cmp);
