@@ -63,7 +63,7 @@ fn bound_snippet(s: String) -> String {
     }
 }
 
-fn collect_roots<'a>(primary: Option<&'a str>, aliases: &'a [String]) -> Vec<&'a str> {
+pub(crate) fn collect_roots<'a>(primary: Option<&'a str>, aliases: &'a [String]) -> Vec<&'a str> {
     primary
         .into_iter()
         .chain(aliases.iter().map(String::as_str))
@@ -71,7 +71,7 @@ fn collect_roots<'a>(primary: Option<&'a str>, aliases: &'a [String]) -> Vec<&'a
 }
 
 /// Append source / project-prefix / since predicates for a `sessions` alias `s`.
-fn push_session_filters(
+pub(crate) fn push_session_filters(
     sql: &mut String,
     binds: &mut Vec<Value>,
     source: Option<&str>,

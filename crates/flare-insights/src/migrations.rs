@@ -5,7 +5,7 @@
 
 use rusqlite_migration::{Migrations, M};
 
-/// Frozen v1 DDL — byte-identical to the original `CREATE TABLE IF NOT EXISTS`
+/// Frozen v1 DDL â€” byte-identical to the original `CREATE TABLE IF NOT EXISTS`
 /// batch (minus the journal/foreign-key pragmas, which run outside migrations).
 pub const V1_DDL: &str = r#"
             CREATE TABLE IF NOT EXISTS sessions (
@@ -157,6 +157,18 @@ pub fn migrations() -> Migrations<'static> {
         ),
         // Refresh cached Claude metadata with the corrected first/last event times.
         M::up("DELETE FROM ingest_file_cursors WHERE source = 'claude_code' OR source GLOB 'claude_code:project:*';"),
+        M::up(
+            "CREATE TABLE insights_turn_vectors (
+                turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE ON UPDATE CASCADE,
+                embedding BLOB NOT NULL
+            );
+            CREATE TRIGGER insights_turn_vectors_changed
+            AFTER UPDATE OF user_text, assistant_text ON turns
+            WHEN old.user_text IS NOT new.user_text OR old.assistant_text IS NOT new.assistant_text
+            BEGIN
+                DELETE FROM insights_turn_vectors WHERE turn_id = new.id;
+            END;",
+        ),
     ])
 }
 
@@ -274,7 +286,7 @@ pub(crate) mod tests {
         let version: i64 = raw
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
     }
 
     #[test]

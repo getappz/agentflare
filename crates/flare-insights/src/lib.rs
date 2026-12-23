@@ -30,6 +30,7 @@ pub mod replay;
 pub mod search;
 pub mod store;
 pub mod store_query;
+pub mod turn_evidence;
 
 pub mod api;
 

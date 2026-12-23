@@ -1677,7 +1677,7 @@ pub(crate) struct AutopilotRequest {
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub(crate) struct InsightsRequest {
     #[schemars(
-        description = "search|recall|show|list|stats|forensics|discover|sync|export|handoff|doctor|reflect|watch|serve"
+        description = "search|evidence|recall|show|list|stats|forensics|discover|sync|export|handoff|doctor|reflect|watch|serve; evidence returns cited turns for past-chat questions"
     )]
     pub(crate) action: String,
     #[schemars(description = "Search text (search)")]

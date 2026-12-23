@@ -244,6 +244,7 @@ impl super::AgentflareMcp {
         if !matches!(
             action.as_str(),
             "search"
+                | "evidence"
                 | "recall"
                 | "show"
                 | "list"
@@ -254,7 +255,7 @@ impl super::AgentflareMcp {
                 | "discover"
         ) {
             return Err(invalid(format!(
-                "unknown insights action '{action}' — use search|recall|show|list|stats|forensics|discover|sync|export|handoff|doctor|reflect|watch|serve"
+                "unknown insights action '{action}' — use search|evidence|recall|show|list|stats|forensics|discover|sync|export|handoff|doctor|reflect|watch|serve"
             )));
         }
         let db = resume_insights_db();
@@ -342,6 +343,26 @@ impl super::AgentflareMcp {
             .map_err(internal)?,
             "export" | "handoff" => {
                 super::insights_manage::document(&store, &req, source.as_deref(), &project_refs)?
+            }
+            "evidence" => {
+                let query = req.query.as_deref().unwrap_or_default();
+                if query.trim().is_empty() {
+                    return Err(invalid("query must not be empty"));
+                }
+                let hits = store
+                    .evidence_search(
+                        query,
+                        &flare_insights::store_query::SearchFilters {
+                            source,
+                            project_prefix: project,
+                            project_aliases,
+                            limit: req.limit.unwrap_or(5),
+                            ..Default::default()
+                        },
+                        agentflare_store::fastembed::try_embed,
+                    )
+                    .map_err(internal)?;
+                serde_json::json!({ "hits": hits })
             }
             "search" => {
                 let query = req.query.clone().unwrap_or_default();

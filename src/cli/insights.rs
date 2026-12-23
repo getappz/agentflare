@@ -72,6 +72,9 @@ pub struct DiscoverArgs {
 
 #[derive(Parser, Debug)]
 pub struct SyncArgs {
+    /// Build or refresh the local semantic search index for transcript turns.
+    #[arg(long)]
+    pub embed_turns: bool,
     /// Re-read unchanged session files to refresh previously omitted evidence.
     #[arg(long)]
     pub force: bool,
@@ -202,8 +205,12 @@ pub struct ShowArgs {
 #[derive(Parser, Debug)]
 pub struct SearchArgs {
     pub query: String,
-    #[arg(long, default_value = "20")]
-    pub limit: usize,
+    /// Return cited transcript turns for answering questions about past chats.
+    #[arg(long)]
+    pub evidence: bool,
+    /// Maximum results (default 5 for evidence, 20 for session search).
+    #[arg(long)]
+    pub limit: Option<usize>,
     #[arg(long)]
     pub json: bool,
 }
@@ -365,6 +372,28 @@ fn run_sync(db: PathBuf, args: SyncArgs) {
     if failed_sources > 0 {
         std::process::exit(1);
     }
+    if args.embed_turns {
+        let filters = flare_insights::store_query::SearchFilters {
+            project_prefix: config.project.map(|p| p.to_string_lossy().into_owned()),
+            project_aliases: config
+                .project_aliases
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            ..Default::default()
+        };
+        match store.index_turn_evidence(
+            &filters,
+            |text| agentflare_store::chunk::chunk_markdown_with_range(text, 160..400),
+            agentflare_store::fastembed::try_embed_batch,
+        ) {
+            Ok(n) => println!("indexed {n} transcript turns"),
+            Err(e) => {
+                eprintln!("cannot index transcript turns: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 }
 
 fn run_list(db: PathBuf, args: ListArgs) {
@@ -485,11 +514,47 @@ fn run_show(db: PathBuf, args: ShowArgs) {
 
 fn run_search(db: PathBuf, args: SearchArgs) {
     let store = open_store(db);
+    if args.evidence {
+        match store.evidence_search(
+            &args.query,
+            &flare_insights::store_query::SearchFilters {
+                limit: args.limit.unwrap_or(5),
+                ..Default::default()
+            },
+            agentflare_store::fastembed::try_embed,
+        ) {
+            Ok(hits) if args.json => println!("{}", serde_json::to_string_pretty(&hits).unwrap()),
+            Ok(hits) => {
+                for hit in hits {
+                    println!(
+                        "{}:{}  {}",
+                        hit.session_id,
+                        hit.turn_seq,
+                        hit.timestamp.unwrap_or_default()
+                    );
+                    if let Some(text) = hit.user_text {
+                        println!("User: {text}");
+                    }
+                    if let Some(text) = hit.assistant_text {
+                        println!("Assistant: {text}");
+                    }
+                    if hit.truncated {
+                        println!("[Turn truncated; open the session for the full turn]");
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("turn evidence search failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let opts = flare_insights::search::SearchOptions {
         query: args.query.clone(),
         source: None,
         project: None,
-        limit: args.limit,
+        limit: args.limit.unwrap_or(20),
         offset: 0,
         include_files: true,
         include_tools: true,
@@ -771,7 +836,7 @@ fn run_discover(db: PathBuf, args: DiscoverArgs) {
     );
     for p in &report.body {
         println!(
-            "[{:?}] sessions={} occurrences={} — {}",
+            "[{:?}] sessions={} occurrences={} â€” {}",
             p.destination, p.distinct_sessions, p.occurrences, p.draft
         );
         println!("  rationale: {}", p.rationale);
