@@ -13,7 +13,8 @@ const EMBEDDING_DIM: usize = 384;
 
 #[derive(Debug, Serialize)]
 pub struct TurnEvidence {
-    pub session_id: String,
+    /// Archived transcript identifier accepted by Insights recall.
+    pub transcript_id: String,
     pub turn_id: String,
     pub turn_seq: u32,
     pub timestamp: Option<String>,
@@ -159,7 +160,7 @@ impl InsightsStore {
         for rowid in ranked.into_iter().take(filters.limit.min(20)) {
             let mut hit = statement.query_row([rowid], |r| {
                 Ok(TurnEvidence {
-                    session_id: r.get(0)?,
+                    transcript_id: r.get(0)?,
                     turn_id: r.get(1)?,
                     turn_seq: r.get(2)?,
                     timestamp: r.get(3)?,
@@ -373,7 +374,7 @@ mod tests {
             .evidence_search("What was the retention limit?", &filters, |_| None)
             .unwrap();
         assert_eq!(hits.len(), 2);
-        assert!(hits.iter().all(|hit| hit.session_id == "inside"));
+        assert!(hits.iter().all(|hit| hit.transcript_id == "inside"));
         assert!(hits.iter().any(|hit| hit
             .assistant_text
             .as_deref()

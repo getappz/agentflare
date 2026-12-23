@@ -523,12 +523,23 @@ fn run_search(db: PathBuf, args: SearchArgs) {
             },
             agentflare_store::fastembed::try_embed,
         ) {
-            Ok(hits) if args.json => println!("{}", serde_json::to_string_pretty(&hits).unwrap()),
-            Ok(hits) => {
+            Ok(mut hits) => {
+                for hit in &mut hits {
+                    for text in [hit.user_text.as_mut(), hit.assistant_text.as_mut()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        *text = crate::mcp_server::secret_scan::redact(text);
+                    }
+                }
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&hits).unwrap());
+                    return;
+                }
                 for hit in hits {
                     println!(
                         "{}:{}  {}",
-                        hit.session_id,
+                        hit.transcript_id,
                         hit.turn_seq,
                         hit.timestamp.unwrap_or_default()
                     );
