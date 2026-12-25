@@ -128,7 +128,7 @@ pub fn run(release: bool, dry_run: bool) {
     crate::ui::success(&format!("installed to {}", target.display()));
     crate::ui::info("run `agentflare --version` to confirm");
 
-    if !install_shims(release, &target) {
+    if !install_git_shim(release, &target) {
         std::process::exit(1);
     }
 }
@@ -155,56 +155,40 @@ fn format_holders(pids: &[u32]) -> String {
     )
 }
 
-/// Build and place the PATH-shim binaries next to the freshly installed
-/// `agentflare`, then run the same hardlink-install `init`'s "shims"
-/// component does. A build failure or missing crate is skipped (the main
-/// binary is already installed by now), but a shim that *fails to install*
-/// (e.g. locked by a running process) is reported as an error and makes this
-/// return `false`. See `shim_install`'s module doc.
-fn install_shims(release: bool, target: &Path) -> bool {
+/// Build and place the `git` PATH-shim binary next to the freshly installed
+/// `agentflare`, then run the same install `init`'s "shims" component does.
+/// A build failure or missing crate is skipped (the main binary is already
+/// installed by now), but a shim that *fails to install* (e.g. locked by a
+/// running process) is reported as an error and makes this return `false`. See `shim_install`'s module doc.
+fn install_git_shim(release: bool, target: &Path) -> bool {
     let Some(bin_dir) = target.parent() else {
         return true;
     };
-    crate::ui::step("building PATH shims (agentflare-shim, git)...");
-    let (shim, git_shim) = match cargo::build_shims(release) {
-        Ok(paths) => paths,
+    crate::ui::step("building git PATH shim...");
+    let src = match cargo::build_git_shim(release) {
+        Ok(path) => path,
         Err(e) => {
-            crate::ui::info(&format!("skipping PATH shims: {e}"));
+            crate::ui::info(&format!("skipping git PATH shim: {e}"));
             return true;
         }
     };
-    for (name, src) in [
-        (crate::shim_install::generic_shim_binary_name(), shim),
-        (crate::cli::git::shim_dest_name().to_string(), git_shim),
-    ] {
-        // Stage-then-rename, not `swap::replace_binary`: these are inert
-        // staging files, not the currently-running agentflare image, so they
-        // don't need its lock-safe rename-aside dance. That dance actively
-        // breaks the git shim here -- its staging file is deleted at the end
-        // of every run (see below), so on the *next* run the target is always
-        // absent, `replace_binary`'s Windows path always takes that as "the
-        // file is locked" and defers the copy to a post-exit `.bat`, and
-        // `shim_install::install()` (called synchronously right after this
-        // loop) never sees it in time.
-        //
-        // A direct `fs::copy` over the destination would overwrite
-        // `agentflare-shim`/`git` in place -- if it failed partway (disk
-        // full, the destination momentarily locked), every one of the
-        // GENERIC_SHIM_TOOLS hardlinks pointing at that same file would break.
-        // Copy to a pid-scoped sibling first and only rename over the real
-        // destination once the copy has fully succeeded, so a failure never
-        // touches the pre-existing shared binary.
-        let dest = bin_dir.join(&name);
-        let staged = bin_dir.join(format!("{name}.{}.new", std::process::id()));
-        let result = fs::copy(&src, &staged).and_then(|_| fs::rename(&staged, &dest));
-        if let Err(e) = result {
-            let _ = fs::remove_file(&staged);
-            crate::ui::error(&format!(
-                "shim install FAILED: could not place {name} next to agentflare: {e}\n{}",
-                describe_holders()
-            ));
-            return false;
-        }
+    // Stage-then-rename, not `swap::replace_binary`: this is an inert staging
+    // file, not the currently-running agentflare image, so it doesn't need
+    // that lock-safe rename-aside dance, which actively breaks it: the file is
+    // deleted at the end of every run (see below), so `replace_binary`'s
+    // Windows path would take the absent target as "locked" and defer the copy
+    // to a post-exit `.bat`, too late for `shim_install` just below.
+    let name = crate::cli::git::shim_dest_name();
+    let dest = bin_dir.join(name);
+    let staged = bin_dir.join(format!("{name}.{}.new", std::process::id()));
+    let result = fs::copy(&src, &staged).and_then(|_| fs::rename(&staged, &dest));
+    if let Err(e) = result {
+        let _ = fs::remove_file(&staged);
+        crate::ui::error(&format!(
+            "shim install FAILED: could not place {name} next to agentflare: {e}\n{}",
+            describe_holders()
+        ));
+        return false;
     }
     let (summary, failed) = crate::shim_install::install_checked();
     if failed {
@@ -217,16 +201,14 @@ fn install_shims(release: bool, target: &Path) -> bool {
     }
 
     // The git-named staging copy only exists so shim_install::install() (just
-    // above) can find and hardlink it into the real, dedicated shims dir.
+    // above) can find and copy it into the real, dedicated shims dir.
     // bin_dir is often a general-purpose PATH dir (e.g. ~/.cargo/bin for a
     // `cargo install` setup dev-install runs from) shared with unrelated
     // tools, so a leftover file literally named "git"/"git.exe" there would
     // silently shadow the real git for anything else resolving it via that
     // PATH entry. dev-install rebuilds this staging copy fresh every run, so
-    // it's safe to remove once install() has consumed it. agentflare-shim is
-    // left in place -- its name can't collide with anything else on PATH.
-    let git_shim_name = crate::cli::git::shim_dest_name();
-    let _ = std::fs::remove_file(bin_dir.join(git_shim_name));
+    // it's safe to remove once install() has consumed it.
+    let _ = fs::remove_file(&dest);
     !failed
 }
 

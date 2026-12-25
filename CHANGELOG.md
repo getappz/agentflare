@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- New installs no longer wrap `cat`, `head`, `tail`, `wc`, `grep`, `egrep`, `fgrep`, `rg`, `find`, `ls`, `curl`, `wget`, `python`, `python3`, `php`, `ps`, `du`, or `df`. When upgrading, remove the old agentflare shims for those names from `~/.agentflare/shims/` (with the `.exe` suffix on Windows). If you use the Bash dispatcher, rerun `agentflare init` to refresh its managed block in `~/.bashenv`.
+- agentflare now installs only the `git` PATH shim. The generic shims that sent other tools (`cargo`, `npm`, `gh`, `docker`, ...) through lean-ctx are gone, and the `~/.bashenv` dispatcher wraps only `git`. When upgrading, delete everything except `git` (`git.exe` on Windows) from `~/.agentflare/shims/`, and rerun `agentflare init` to refresh the managed block in `~/.bashenv`.
 
 ### Added
 

@@ -3,11 +3,11 @@
 //! non-interactive shell reads neither `.bashrc` nor `.bash_profile`. Two
 //! independent, marker-delimited blocks live in the same file:
 //!
-//! - "agentflare shims": a bash-function dispatcher that routes bare
-//!   tool-name calls (git, npm, cargo, ...) through `lean-ctx -c` while an
-//!   agent CLI is active — the bash-function-level companion to the PATH
-//!   shims `shim_install.rs` installs (functions shadow PATH resolution, so
-//!   this still fires even before/without those shims on PATH).
+//! - "agentflare shims": a bash-function dispatcher that routes bare `git`
+//!   calls through `lean-ctx -c` while an agent CLI is active — the
+//!   bash-function-level companion to the `git` PATH shim `shim_install.rs`
+//!   installs (functions shadow PATH resolution, so this still fires even
+//!   before/without that shim on PATH).
 //! - "agentflare guard": a DEBUG-trap that blocks `rm -rf /`-class commands
 //!   and force-push in agentflare-tracked repos, independent of PATH/shell
 //!   aliasing.
@@ -32,47 +32,42 @@ const SHIMS_END: &str = "# <<< agentflare shims <<<";
 const GUARD_START: &str = "# >>> agentflare guard >>>";
 const GUARD_END: &str = "# <<< agentflare guard <<<";
 
-fn shims_block() -> String {
-    let tools = crate::shim_install::bashenv_tool_list().join(" ");
-    format!(
-        r#"# Sourced by non-interactive bash via BASH_ENV (Claude Code settings.json env).
+fn shims_block() -> &'static str {
+    r#"# Sourced by non-interactive bash via BASH_ENV (Claude Code settings.json env).
 # OS-level output compression, combining lean-ctx's own alias/function dispatch
 # (item #146) with this project's mise-style .agentflare directory scoping.
-# No PATH dir, no generated files: one dispatcher + a function per tool name,
-# defined fresh every shell start. Keep the name list synced with lean-ctx's
-# own catalog / rewrite_registry.rs. `function name {{ }}` (no parens) accepts
-# hyphens (docker-compose, golangci-lint), unlike `name() {{ }}`.
+# No PATH dir, no generated files: one dispatcher + a `git` function, defined
+# fresh every shell start.
 # project gate (mise-shim style): only act inside agentflare-managed projects
 # -- walk up from $PWD for a .agentflare marker, builtins only. Stop at
 # $HOME: ~/.agentflare is the app's own data dir, not a project marker --
 # without this the walk-up false-positives on anything under home. Shared by
 # the shim dispatcher below and the af-guard DEBUG trap further down -- both
 # need "is this actually an agentflare-tracked repo" before acting.
-_af_in_scoped_project() {{
+_af_in_scoped_project() {
   local _af_pd=$PWD _af_pn
   while :; do
     [ "$_af_pd" = "$HOME" ] && return 1
     [ -e "$_af_pd/.agentflare" ] && return 0
     [ "$_af_pd" = / ] && return 1
-    _af_pn=${{_af_pd%/*}}
+    _af_pn=${_af_pd%/*}
     [ -z "$_af_pn" ] && _af_pn=/
     [ "$_af_pn" = "$_af_pd" ] && return 1
     _af_pd=$_af_pn
   done
-}}
-_af_dispatch() {{
+}
+_af_dispatch() {
   local _af_cmd=$1; shift
-  if [ -n "${{LEAN_CTX_DISABLED:-}}" ] || [ -n "${{LEAN_CTX_NO_HOOK:-}}" ]; then command "$_af_cmd" "$@"; return; fi
-  # Re-entry guard (mirrors the compiled PATH shim, agentflare-shim/src/lib.rs
-  # REENTRY_MARKER): already inside a command tree an agentflare dispatcher
+  if [ -n "${LEAN_CTX_DISABLED:-}" ] || [ -n "${LEAN_CTX_NO_HOOK:-}" ]; then command "$_af_cmd" "$@"; return; fi
+  # Re-entry guard: already inside a command tree an agentflare dispatcher
   # handed to lean-ctx -- or one lean-ctx itself owns -- so run the real tool.
   # Without this, a shell lean-ctx spawns can re-source this file with
   # lean-ctx's own markers cleared and start the lean-ctx -> bash -> lean-ctx
   # lap again without bound (the 2026-09-16 fork-bomb, image-qc vents #274/#278).
-  if [ -n "${{AGENTFLARE_SHIM_ACTIVE:-}}" ] || [ -n "${{LEAN_CTX_WRAPPED:-}}" ]; then command "$_af_cmd" "$@"; return; fi
+  if [ -n "${AGENTFLARE_SHIM_ACTIVE:-}" ] || [ -n "${LEAN_CTX_WRAPPED:-}" ]; then command "$_af_cmd" "$@"; return; fi
   if [ -t 1 ]; then command "$_af_cmd" "$@"; return; fi
-  if [ -z "${{CLAUDECODE:-}}" ] && [ -z "${{CURSOR_AGENT:-}}" ] && [ -z "${{CODEX_CLI_SESSION:-}}" ] \
-     && [ -z "${{GEMINI_SESSION:-}}" ] && [ -z "${{CODEBUDDY:-}}" ] && [ -z "${{LEAN_CTX_AGENT:-}}" ]; then
+  if [ -z "${CLAUDECODE:-}" ] && [ -z "${CURSOR_AGENT:-}" ] && [ -z "${CODEX_CLI_SESSION:-}" ] \
+     && [ -z "${GEMINI_SESSION:-}" ] && [ -z "${CODEBUDDY:-}" ] && [ -z "${LEAN_CTX_AGENT:-}" ]; then
     command "$_af_cmd" "$@"; return
   fi
   if ! _af_in_scoped_project; then command "$_af_cmd" "$@"; return; fi
@@ -80,12 +75,8 @@ _af_dispatch() {{
   local _af_rc=$?
   if [ "$_af_rc" -eq 126 ] || [ "$_af_rc" -eq 127 ]; then command "$_af_cmd" "$@"; return; fi
   return "$_af_rc"
-}}
-for _af_c in {tools}; do
-  eval "function $_af_c {{ _af_dispatch $_af_c \"\$@\"; }}"
-done
-unset _af_c"#
-    )
+}
+git() { _af_dispatch git "$@"; }"#
 }
 
 fn guard_block() -> &'static str {
@@ -223,7 +214,7 @@ fn set_bash_env_setting() -> EnvWireOutcome {
 /// wired in `~/.claude/settings.json`.
 pub fn is_installed() -> bool {
     let content = fs::read_to_string(bashenv_path()).unwrap_or_default();
-    has_current_block(&content, SHIMS_START, SHIMS_END, &shims_block())
+    has_current_block(&content, SHIMS_START, SHIMS_END, shims_block())
         && has_current_block(&content, GUARD_START, GUARD_END, guard_block())
         && bash_env_is_set()
 }
@@ -234,7 +225,7 @@ pub fn is_installed() -> bool {
 pub fn ensure_installed() -> String {
     let path = bashenv_path();
     let existing = fs::read_to_string(&path).unwrap_or_default();
-    let (content, shims_changed) = upsert_block(&existing, SHIMS_START, SHIMS_END, &shims_block());
+    let (content, shims_changed) = upsert_block(&existing, SHIMS_START, SHIMS_END, shims_block());
     let (content, guard_changed) = upsert_block(&content, GUARD_START, GUARD_END, guard_block());
 
     let file_changed = shims_changed || guard_changed;
@@ -465,12 +456,12 @@ mod tests {
              exec bash -c \"$*\"\n",
         )
         .unwrap();
-        let fake_cargo = bin.join("cargo");
-        fs::write(&fake_cargo, "#!/bin/sh\nprintf 'cargo ran\\n'\n").unwrap();
+        let fake_git = bin.join("git");
+        fs::write(&fake_git, "#!/bin/sh\nprintf 'git ran\\n'\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            for script in [&fake_lean_ctx, &fake_cargo] {
+            for script in [&fake_lean_ctx, &fake_git] {
                 fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
@@ -488,7 +479,7 @@ mod tests {
         let posix = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
 
         let output = std::process::Command::new(&bash)
-            .args(["-c", r#"[ "$(type -t cat)" = file ] && cargo"#])
+            .args(["-c", r#"[ "$(type -t cat)" = file ] && git"#])
             .current_dir(&project)
             .env("PATH", filtered)
             .env("BASH_ENV", posix(&bashenv))
@@ -515,18 +506,7 @@ mod tests {
             "wrapped command must still run and succeed after the single lap\nstderr: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.stdout, b"cargo ran\n");
-    }
-
-    #[test]
-    fn bashenv_tool_list_includes_git_and_uv_but_not_duplicated() {
-        let tools = crate::shim_install::bashenv_tool_list();
-        assert_eq!(tools.iter().filter(|&&t| t == "git").count(), 1);
-        assert_eq!(tools.iter().filter(|&&t| t == "uv").count(), 1);
-        // sorted, per the `for _af_c in ...` line's expectations
-        let mut sorted = tools.clone();
-        sorted.sort_unstable();
-        assert_eq!(tools, sorted);
+        assert_eq!(output.stdout, b"git ran\n");
     }
 
     #[test]

@@ -807,17 +807,16 @@ pub fn get_components(host: &str) -> Vec<Component> {
                 })
             }),
         },
-        // PATH shims (`~/.agentflare/shims/`): route bare tool-name calls
-        // (git, npm, cargo, ...) through lean-ctx when an agent CLI is
-        // active. Host-independent -- the shim binary itself gates on
-        // agent-env markers at runtime, so installing it once here covers
-        // every agent. No-ops (and says so) on a build that doesn't bundle
-        // the shim binaries next to `agentflare` yet.
+        // `git` PATH shim (`~/.agentflare/shims/`): branch guard and audit
+        // log for agent git calls. Host-independent -- the shim binary itself
+        // gates on agent-env markers at runtime, so installing it once here
+        // covers every agent. No-ops (and says so) on a build that doesn't
+        // bundle the shim binary next to `agentflare`.
         Component {
             id: "shims",
             needs_consent: true,
-            describe: "PATH shims (~/.agentflare/shims/) for git + common CLI tools — routes bare tool calls through lean-ctx while an agent CLI is active".to_string(),
-            check: Box::new(crate::shim_install::all_shims_present),
+            describe: "git PATH shim (~/.agentflare/shims/) — branch guard and audit log for git calls while an agent CLI is active".to_string(),
+            check: Box::new(crate::shim_install::git_shim_present),
             apply: Box::new(crate::shim_install::install),
         },
         // Branch-protection git hooks (.githooks/, core.hooksPath): the
@@ -845,7 +844,7 @@ pub fn get_components(host: &str) -> Vec<Component> {
         },
         // Claude Code's non-interactive Bash tool sources `~/.bashenv` via
         // BASH_ENV -- the lean-ctx function dispatcher (bash-level companion
-        // to the PATH shims above) and the force-push/rm -rf DEBUG-trap
+        // to the git PATH shim above) and the force-push/rm -rf DEBUG-trap
         // guard both live there. Only claude-code has a BASH_ENV mechanism
         // to hook, so every other host reports satisfied.
         Component {
