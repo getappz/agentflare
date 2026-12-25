@@ -120,7 +120,6 @@ dependencies = [
  "rusqlite",
  "rusqlite_migration",
  "rust-embed",
- "same-file",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -366,7 +365,6 @@ name = "agentflare-shim"
 version = "0.1.0"
 dependencies = [
  "agentflare-workspace-hack",
- "dirs",
  "flare-process",
  "which",
 ]

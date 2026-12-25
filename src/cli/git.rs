@@ -321,9 +321,7 @@ pub fn run(args: GitArgs) {
     }
 }
 
-/// Canonical location: `~/.agentflare/shims/` -- same directory
-/// `agentflare-shim` (item #227's lean-ctx PATH shim) already uses, so
-/// there's one PATH entry to manage, not several.
+/// Canonical location: `~/.agentflare/shims/`.
 pub(crate) fn shims_dir() -> PathBuf {
     crate::paths::agentflare_dir().join("shims")
 }
@@ -390,9 +388,8 @@ fn uninstall_shim() {
             "agentflare git uninstall-shim: cannot remove {dest:?}: {e}"
         )),
     }
-    // Deliberately leaves the shims dir on PATH -- other shims (e.g. the
-    // lean-ctx one) may still live there; removing just this binary is
-    // enough to fully restore normal git behavior.
+    // Deliberately leaves the shims dir on PATH -- removing just this binary
+    // is enough to fully restore normal git behavior.
 }
 
 /// Prepends `dir` to the current user's persistent PATH (Windows: the

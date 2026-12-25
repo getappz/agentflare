@@ -78,8 +78,7 @@ fn parse_executable_path(build_json: &str) -> Option<PathBuf> {
 }
 
 /// Same as [`parse_executable_path`], generalized to any cargo target name --
-/// `build_shims` requests two binaries (`agentflare-shim`, `git`) in one
-/// invocation and needs to pick each one out of the same JSON stream.
+/// [`build_git_shim`] looks for `git`.
 fn parse_named_executable_path(build_json: &str, target_name: &str) -> Option<PathBuf> {
     let mut found = None;
     for line in build_json.lines() {
@@ -103,20 +102,16 @@ fn parse_named_executable_path(build_json: &str, target_name: &str) -> Option<Pa
     found
 }
 
-/// Build the PATH-shim binaries (`agentflare-shim`, and `flare-git-shim`'s
-/// `git`-named bin) from the current source tree.
+/// Build the PATH-shim binary (`flare-git-shim`'s `git`-named bin) from the
+/// current source tree.
 ///
-/// Independent of [`build_and_locate`] on purpose: these are a nice-to-have
+/// Independent of [`build_and_locate`] on purpose: the shim is a nice-to-have
 /// (see `shim_install`'s module doc), so a compile error here must never
-/// abort `dev-install`'s main-binary swap. Returns `(shim, git_shim)`.
-pub(crate) fn build_shims(release: bool) -> Result<(PathBuf, PathBuf), String> {
+/// abort `dev-install`'s main-binary swap.
+pub(crate) fn build_git_shim(release: bool) -> Result<PathBuf, String> {
     let mut cmd = flare_process::command("cargo");
     cmd.args([
         "build",
-        "-p",
-        "agentflare-shim",
-        "--bin",
-        "agentflare-shim",
         "-p",
         "flare-git-shim",
         "--bin",
@@ -147,12 +142,8 @@ pub(crate) fn build_shims(release: bool) -> Result<(PathBuf, PathBuf), String> {
         return Err("cargo build failed".to_string());
     }
 
-    let shim = parse_named_executable_path(&json, "agentflare-shim")
-        .ok_or_else(|| "cargo build did not report an agentflare-shim executable".to_string())?;
-    let git_shim = parse_named_executable_path(&json, "git").ok_or_else(|| {
-        "cargo build did not report a git (flare-git-shim) executable".to_string()
-    })?;
-    Ok((shim, git_shim))
+    parse_named_executable_path(&json, "git")
+        .ok_or_else(|| "cargo build did not report a git (flare-git-shim) executable".to_string())
 }
 #[cfg(test)]
 mod tests {
