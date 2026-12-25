@@ -69,3 +69,6 @@ node_modules/
 
 # local npm cache created by sandboxed agent runs
 .npm-cache/
+
+# embedding/rerank models fastembed downloads when tests run (~1.8 GB)
+.fastembed_cache/
