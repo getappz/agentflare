@@ -255,20 +255,20 @@ fn deny_canonical_detach_reason(
     if !agentflare_shim::in_scoped_project(repo_root, dirs::home_dir().as_deref()) {
         return None;
     }
+    // Which deny applies is decided before the worktree check: that check
+    // spawns two `git rev-parse` processes, and most subcommands can neither
+    // create a branch nor detach HEAD, so they never need it.
+    let reason = if classify::is_branch_create(subcommand, args) {
+        "this would create a new branch in the canonical checkout (not an isolated worktree) while agent-invoked -- feature work belongs in a worktree. Call `item(action=\"claim\", id=<item>)` to provision one."
+    } else if classify::would_detach_head(repo_root, subcommand, args) {
+        "this would detach HEAD in the canonical checkout (not an isolated worktree) while agent-invoked -- work in an isolated worktree instead."
+    } else {
+        return None;
+    };
     if branch::is_linked_worktree(repo_root) {
         return None; // agent worktrees are exactly where this is expected
     }
-    if classify::is_branch_create(subcommand, args) {
-        return Some(
-            "this would create a new branch in the canonical checkout (not an isolated worktree) while agent-invoked -- feature work belongs in a worktree. Call `item(action=\"claim\", id=<item>)` to provision one.".to_string()
-        );
-    }
-    if !classify::would_detach_head(repo_root, subcommand, args) {
-        return None;
-    }
-    Some(
-        "this would detach HEAD in the canonical checkout (not an isolated worktree) while agent-invoked -- work in an isolated worktree instead.".to_string()
-    )
+    Some(reason.to_string())
 }
 
 #[derive(serde::Deserialize)]
@@ -557,6 +557,33 @@ fn main() {
     }
 
     let cwd = env::current_dir().unwrap_or_default();
+
+    // A read can't be denied: `classify` passes it through, the
+    // canonical-detach guard only looks at checkout/switch, and no
+    // scope-check/snapshot/reset warning applies. So skip the `git
+    // rev-parse --show-toplevel` spawn every agent read used to pay and
+    // only find out whether we're in a work tree, to audit exactly what the
+    // full path would. Repo-selecting env vars take the full path.
+    if let Some(idx) = subcommand_idx
+        && classify::is_read_only_subcommand(&str_args[idx])
+        && !classify::is_destructive(&str_args[idx], &str_args[idx + 1..])
+        && !flare_git_core::shell::GIT_LOCATION_ENV
+            .iter()
+            .any(|v| env::var_os(v).is_some())
+    {
+        if cwd.ancestors().any(|d| d.join(".git").exists())
+            && let Some(audit_path) = audit::default_path("git.jsonl")
+        {
+            let event = classify::Event {
+                subcommand: str_args[idx].clone(),
+                args: str_args[idx + 1..].to_vec(),
+                disposition: classify::Disposition::Passthrough,
+            };
+            let _ = audit::log_event(&audit_path, &event);
+        }
+        exec_real(&tool, filtered_path.as_ref(), &args);
+    }
+
     let Some(repo_root) = branch::repo_toplevel(&cwd) else {
         // Not inside a git repo at all -- nothing to classify (e.g. `git
         // init`, `git clone` into a fresh directory, `git --version`).

@@ -860,7 +860,25 @@ fn append_prompt_context(
     intent
 }
 
+/// `AGENTFLARE_HOOK_TIMING=1` prints per-phase wall time to stderr.
+struct PhaseTimer(Option<std::time::Instant>);
+impl PhaseTimer {
+    fn new() -> Self {
+        Self(std::env::var_os("AGENTFLARE_HOOK_TIMING").map(|_| std::time::Instant::now()))
+    }
+    fn mark(&mut self, label: &str) {
+        if let Some(t) = &mut self.0 {
+            eprintln!(
+                "[agentflare] timing {label}: {} ms",
+                t.elapsed().as_millis()
+            );
+            *t = std::time::Instant::now();
+        }
+    }
+}
+
 pub fn prompt_submit(agent: &str) {
+    let mut tm = PhaseTimer::new();
     let Some(input) = read_stdin_or_skip("UserPromptSubmit") else {
         return;
     };
@@ -878,7 +896,9 @@ pub fn prompt_submit(agent: &str) {
                 .map(String::from)
         });
 
+    tm.mark("stdin");
     let mut s = state::load();
+    tm.mark("state");
 
     if prompt == "/agentflare" || prompt == "/agentflare status" {
         let state = if s.active { "ACTIVE" } else { "off" };
@@ -912,6 +932,7 @@ pub fn prompt_submit(agent: &str) {
         crate::hook_messages::MailSurface::BeforeSubmitPrompt,
     );
 
+    tm.mark("hook_messages::sync");
     if !s.active {
         if !agent_msgs.is_empty() && agent != "cursor" {
             let out = json!({
@@ -935,7 +956,7 @@ pub fn prompt_submit(agent: &str) {
     // never blocks the hook or surfaces errors to the agent). Always report
     // the outcome to stderr — including "0 filed" and a caught panic — so a
     // dead capture pipeline isn't indistinguishable from an idle one.
-    match std::panic::catch_unwind(crate::vent::consolidate::consolidate) {
+    match std::panic::catch_unwind(crate::vent::consolidate::consolidate_if_due) {
         Ok(r) => eprintln!(
             "[agentflare] vent: consolidate ran, {} item(s) filed",
             r.items_created.len()
@@ -943,6 +964,7 @@ pub fn prompt_submit(agent: &str) {
         Err(_) => eprintln!("[agentflare] vent: consolidate panicked — skipping this turn"),
     }
 
+    tm.mark("vent consolidate");
     let jev_router = crate::optimize::jev_router::enabled();
     let router = (!jev_router).then(crate::optimize::active_router);
     let mut jev_route_ctx = None;
@@ -1015,14 +1037,18 @@ pub fn prompt_submit(agent: &str) {
             session_bits.push(nudge);
         }
     }
+    tm.mark("runtime+route");
     let components = get_components(agent);
+    tm.mark("components");
     let mut bits = if first_turn {
         identity_bits(&components)
     } else {
         vec![]
     };
+    tm.mark("identity_bits");
     let nudge_bypass =
         crate::nudge_pace::submit_nudge_bypass_cooldown(session_id.as_deref(), first_turn);
+    tm.mark("nudge_bypass");
     if crate::pm_mode::is_active() {
         let pace_key = format!("pm-mode-nudge:{agent}");
         if let Some(nudge) = crate::nudge_pace::paced_submit_nudge(
@@ -1034,12 +1060,15 @@ pub fn prompt_submit(agent: &str) {
             bits.push(nudge);
         }
     }
+    tm.mark("pm nudge");
     if !prompt.is_empty()
         && let Some(block) = crate::mentions::expand(prompt)
     {
         bits.push(block);
     }
+    tm.mark("mentions");
     let pending = components.iter().any(|c| c.needs_consent && !(c.check)());
+    tm.mark("pending check");
     if pending {
         let pace_key = format!("setup-nudge:{agent}");
         if let Some(nudge) = crate::nudge_pace::paced_submit_nudge(
@@ -1050,11 +1079,13 @@ pub fn prompt_submit(agent: &str) {
             bits.push(nudge);
         }
     }
+    tm.mark("nudges+mentions");
     if prompt.is_empty() {
         bits.extend(session_bits);
     } else {
         let intent = append_prompt_context(&mut bits, session_bits, prompt);
 
+        tm.mark("coaching+classify");
         let mut skill_pick = None;
         let mut pending_rerank = None;
         if intent.confidence >= 0.5 {
@@ -1062,7 +1093,9 @@ pub fn prompt_submit(agent: &str) {
             if db_path.exists()
                 && let Ok(mut registry) = skill_registry::Registry::open_default(&db_path)
             {
+                tm.mark("registry open");
                 let _ = registry.ensure_fresh(crate::components::detected_skill_agents);
+                tm.mark("registry ensure_fresh");
                 let limit = crate::skill_rerank::fetch_limit(3);
                 if let Ok(skills) = crate::skill_detect::find_skills(
                     &intent,
@@ -1094,8 +1127,10 @@ pub fn prompt_submit(agent: &str) {
                 }
             }
         }
+        tm.mark("find_skills+rerank prep");
         let decisions =
             crate::hook_decide_batch::run(prompt, jev_route_ctx.as_ref(), pending_rerank.as_ref());
+        tm.mark("decide_batch");
         if let Some(nudge) = decisions.route_nudge {
             bits.push(nudge);
         }

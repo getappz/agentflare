@@ -376,6 +376,59 @@ fn escape_hatch_deny_is_logged_to_the_audit_log() {
     assert!(content.contains("-C/--git-dir/--work-tree"), "{content}");
 }
 
+/// Git processes a shim call spawned (itself included), via `GIT_TRACE`
+/// to a file: the shim's own git calls capture stderr.
+fn git_processes(repo: &Path, home: &Path, args: &[&str]) -> (Output, usize) {
+    let trace = home.join("git-trace.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_git"))
+        .args(args)
+        .current_dir(repo)
+        .env("CLAUDECODE", "1")
+        .env("AGENTFLARE_HOME_OVERRIDE", home)
+        .env("GIT_TRACE", &trace)
+        .output()
+        .unwrap();
+    let log = std::fs::read_to_string(&trace).unwrap_or_default();
+    (out, log.matches("trace: built-in").count())
+}
+
+#[test]
+fn read_in_a_repo_spawns_only_the_real_git_and_is_audited() {
+    let repo = init_repo();
+    let home = tempfile::TempDir::new().unwrap();
+    let (out, spawned) = git_processes(repo.path(), home.path(), &["status", "--short"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        spawned, 1,
+        "a read must not pay the classification preamble"
+    );
+    let audit_log = home
+        .path()
+        .join(".agentflare")
+        .join("audit")
+        .join("git.jsonl");
+    let content = std::fs::read_to_string(&audit_log).expect("audit log must exist");
+    assert!(content.contains("status"), "{content}");
+    assert!(content.contains("Passthrough"), "{content}");
+}
+
+#[test]
+fn read_outside_a_repo_is_not_audited() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    let out = shim(dir.path(), home.path(), &["config", "--global", "--list"]);
+    let _ = out; // exit status depends on the host's global config
+    let audit_log = home
+        .path()
+        .join(".agentflare")
+        .join("audit")
+        .join("git.jsonl");
+    assert!(
+        !audit_log.exists(),
+        "the full path never audited non-repo reads"
+    );
+}
+
 #[test]
 fn outside_a_git_repo_passes_through() {
     let dir = tempfile::TempDir::new().unwrap();

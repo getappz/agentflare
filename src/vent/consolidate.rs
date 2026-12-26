@@ -17,11 +17,21 @@ pub struct ConsolidateReport {
     pub held: usize,
 }
 
-pub fn read_new_lines(log_path: &Path, cursor_path: &Path) -> (Vec<VentLine>, u64) {
-    let mut offset = std::fs::read_to_string(cursor_path)
+fn cursor_offset(cursor_path: &Path) -> u64 {
+    std::fs::read_to_string(cursor_path)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// Whether the log holds bytes past the cursor (or was truncated below it):
+/// the same test `read_new_lines` makes, without reading any lines.
+fn has_unread(log_path: &Path, cursor_path: &Path) -> bool {
+    std::fs::metadata(log_path).is_ok_and(|m| m.len() != cursor_offset(cursor_path))
+}
+
+pub fn read_new_lines(log_path: &Path, cursor_path: &Path) -> (Vec<VentLine>, u64) {
+    let mut offset = cursor_offset(cursor_path);
     let Ok(mut file) = std::fs::File::open(log_path) else {
         return (Vec::new(), offset);
     };
@@ -316,7 +326,46 @@ fn sweep_escalations(conn: &rusqlite::Connection, project_id: &str, now: i64) ->
     sweep
 }
 
+/// Minimum gap between escalation sweeps run from the prompt hook. The
+/// tightest SLA (`escalation_sla_secs`) is 15 minutes, so a minute's delay
+/// changes nothing a human would see.
+const SWEEP_INTERVAL_SECS: u64 = 60;
+
+/// Hot-path entry for UserPromptSubmit. A full pass opens and migrates the
+/// backend db and re-reads every open escalation: ~1.8 s per prompt even
+/// with nothing to do. This skips all of it unless vent lines are waiting
+/// or a sweep is due (tracked by the mtime of a `.swept` file beside the
+/// cursor, since each hook is a fresh process).
+pub fn consolidate_if_due() -> ConsolidateReport {
+    consolidate_if_due_at(&paths::log_path())
+}
+
+fn consolidate_if_due_at(log: &Path) -> ConsolidateReport {
+    let cursor = paths::cursor_path_for(log);
+    let stamp = paths::swept_path_for(log);
+    let sweep_due = std::fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .map_or(true, |t| {
+            t.elapsed()
+                .map_or(false, |d| d.as_secs() >= SWEEP_INTERVAL_SECS)
+        });
+    if !sweep_due && !has_unread(log, &cursor) {
+        return ConsolidateReport::default();
+    }
+    // Stamped before the pass, so hooks racing in behind this one skip it.
+    if let Some(dir) = stamp.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&stamp, b"");
+    consolidate_at(log, &cursor)
+}
+
 pub fn consolidate() -> ConsolidateReport {
+    let log = paths::log_path();
+    consolidate_at(&log, &paths::cursor_path_for(&log))
+}
+
+fn consolidate_at(log: &Path, cursor: &Path) -> ConsolidateReport {
     let empty = ConsolidateReport::default();
     let conn = match agentflare_backend::db::open_db(&paths::backend_db_path()) {
         Ok(c) => c,
@@ -324,7 +373,7 @@ pub fn consolidate() -> ConsolidateReport {
     };
     let link_file = paths::repo_root().join(".agentflare").join("project.json");
     let Ok(bytes) = std::fs::read(&link_file) else {
-        let (lines, _) = read_new_lines(&paths::log_path(), &paths::cursor_path());
+        let (lines, _) = read_new_lines(log, cursor);
         return ConsolidateReport {
             buffered_no_project: lines.len(),
             ..empty
@@ -345,14 +394,7 @@ pub fn consolidate() -> ConsolidateReport {
     let Some(state) = default_state else {
         return empty;
     };
-    consolidate_core(
-        &conn,
-        &project.id,
-        &state.id,
-        &paths::log_path(),
-        &paths::cursor_path(),
-    )
-    .unwrap_or_default()
+    consolidate_core(&conn, &project.id, &state.id, log, cursor).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -759,5 +801,36 @@ mod tests {
 
         let (state, _, _, _) = escalation_row(&conn);
         assert_eq!(state, "resolved");
+    }
+
+    #[test]
+    fn consolidate_if_due_skips_the_db_while_idle_and_runs_once_a_sweep_is_due() {
+        crate::paths::test_support::with_temp_home(|| {
+            // An explicit log path: `paths::log_path()` derives the repo
+            // from cwd, which other tests change concurrently.
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("repo.jsonl");
+            let stamp = paths::swept_path_for(&log);
+            std::fs::write(&stamp, b"").unwrap();
+            consolidate_if_due_at(&log);
+            assert!(
+                !paths::backend_db_path().exists(),
+                "no vent lines and a fresh sweep must not open the db"
+            );
+
+            let old = std::time::SystemTime::now()
+                - std::time::Duration::from_secs(SWEEP_INTERVAL_SECS + 5);
+            std::fs::File::options()
+                .write(true)
+                .open(&stamp)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            consolidate_if_due_at(&log);
+            assert!(
+                paths::backend_db_path().exists(),
+                "a due sweep must run the pass"
+            );
+        });
     }
 }

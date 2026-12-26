@@ -161,7 +161,7 @@ pub(crate) fn git_binary() -> PathBuf {
 
 /// Environment variables that override which repository, work tree or index
 /// a git command operates on, regardless of its cwd.
-pub(crate) const GIT_LOCATION_ENV: [&str; 7] = [
+pub const GIT_LOCATION_ENV: [&str; 7] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
